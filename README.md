@@ -7,7 +7,7 @@
 <p align="center"><strong>Draw. Animate. Replay.</strong><br>
 A free, local-first illustration, frame-animation and speedpaint timelapse studio that runs entirely in your browser — installable as an offline web app.</p>
 
-<p align="center"><strong>Installable PWA</strong> · <strong>Version 2.1.0</strong> · <strong>Offline-ready</strong> · <strong>GitHub Pages</strong><br><a href="https://minicookiewolf.github.io/the-free-2d-app/"><strong>Open The Free 2D App →</strong></a></p>
+<p align="center"><strong>Installable PWA</strong> · <strong>Version 2.2.0</strong> · <strong>Offline-ready</strong> · <strong>GitHub Pages</strong><br><a href="https://minicookiewolf.github.io/the-free-2d-app/"><strong>Open The Free 2D App →</strong></a></p>
 
 ![My Gallery](docs/screenshots/gallery.png)
 
@@ -16,6 +16,8 @@ A free, local-first illustration, frame-animation and speedpaint timelapse studi
 **The Free 2D App** is a complete 2D art studio for the web. It opens on **My Gallery**, where your artworks are saved locally on this device. From there you can create an **Illustration** with its own layers, or an **Animation** using either a **Frame strip** (every frame owns a separate layer stack) or **Layer tracks** (a Flash-style timeline with layers as separate rows and independent keyframes across frames). Timelapse recording is always on in the background and driven by changes, so a speedpaint can be exported at the end — or used to recover the artwork if saved data is ever damaged.
 
 It is an **installable Progressive Web App**: served statically from GitHub Pages, it can be installed from Chrome or Edge on an Android tablet, phone or desktop, launches full-screen, and keeps working offline from a versioned service-worker cache. The **Versions & updates** dialog lists app versions with a full changelog and includes a **Check for updates** button that compares the installed build with the latest published build and installs it in one tap.
+
+The interface adapts from large desktops down to phones: on compact screens the tool and colour/layers panels become overlay drawers, the timeline dock compacts and can be minimised, and the gallery reflows to a two-column grid. On touchscreens you can navigate and edit with familiar gestures — drag two fingers to move the canvas, pinch to zoom, circle to rotate, tap two fingers to undo, tap three fingers to redo, long-press with the Brush for Quick Eyedropper, and touch with a second finger while drawing to cancel the stroke. All touch shortcuts and the Quick Eyedropper delay are configurable under **Gestures & touch**.
 
 ![Versions & updates — installed version, Check for updates and changelog](docs/screenshots/versions-updates.png)
 
@@ -157,18 +159,55 @@ Timelapse is intentionally **not** part of the main drawing chrome: there is no 
 
 Shortcuts are ignored while typing in text fields, but range sliders, color inputs and checkboxes never swallow shortcuts. The in-app sheet opens with `Shift + /`.
 
-### 7. Installable web app, versions & updates (PWA)
+### 7. Touchscreen gestures, shortcuts & mobile layout
+
+**Canvas touch navigation** works with every tool and needs no toggle for pan/pinch:
+
+| Touch gesture | Action |
+| --- | --- |
+| Drag with two fingers | Move / pan the canvas |
+| Pinch with two fingers | Zoom in and out around your fingers |
+| Circle with two fingers | Rotate the canvas view (can be turned off with **View rotation**) |
+| Tap with two fingers | Undo, including its timelapse capture — toggle **Undo by two-finger tap** |
+| Tap with three fingers | Redo — toggle **Redo by three-finger tap** |
+| Touch with a second finger while drawing | Cancel the current brush, eraser, smudge, shape, gradient or pixel-move stroke with no history entry, timelapse capture or accidental undo |
+| Long-press with the Brush tool | **Quick Eyedropper:** picks the colour under your finger, discards the temporary brush mark and keeps the Brush active. Touch with a second finger while holding to cancel without undoing |
+| Draw with a stylus pen | A pen takes over from fingers; with **Palm rejection** on, resting finger touches are ignored while the pen is drawing |
+
+- Two- and three-finger taps use a movement dead zone (and a short tap window) so taps never nudge the view, while multi-finger navigation starts smoothly once fingers move or pinch. The first finger's temporary contact is cancelled the moment a second finger lands, leaving no stray mark.
+- **Gestures & touch dialog:** open **Menu → Gestures & touch…** in the studio, or **Touch settings** in the Gestures & keyboard shortcuts sheet. It includes always-on navigation guidance and toggles for **Undo by two-finger tap**, **Redo by three-finger tap**, **View rotation**, **Quick Eyedropper by long press** and **Palm rejection**, plus an **Activation time** slider from **0.1 s to 2.0 s** (disabled while Quick Eyedropper is off), **Reset to defaults** and automatic saving per device (`free2d-touch-settings-v1` in local storage).
+- **Keyboard, mouse and stylus shortcuts keep working alongside touch:** `Ctrl+Z`/`Ctrl+Shift+Z`/`Ctrl+Y`, tool keys, right-click Quick Eyedropper, `Ctrl+Alt+drag` brush resize, space-drag pan and the `Z`/`R` hold gestures are unchanged.
+
+**Responsive layout for phones and tablets:**
+
+- **≤ 1100 px wide (tablet portrait, most phones, narrow windows):** the left tools panel and right colour/layers panel become overlay drawers and start closed, giving the canvas the full width. Floating **Tools** and **Color & Layers** buttons on the canvas open them; the dimmed backdrop or the drawer's X button closes them. Only one drawer opens at a time.
+- **Phone top bar:** a compact 48 px bar (44 px in short landscape). Below 480 px the document title is hidden and Illustrate/Animate switch to icon + count so undo, redo, export and menu stay reachable without overflow. The export and main menu popovers become viewport-fitted panels.
+- **Timeline dock:** on phones the toolbar becomes a single horizontally scrollable row with frame/keyframe actions ordered right after playback; the Frames/Layers style switch and card/layer grid stay full-width. A **Minimize timeline / Expand timeline** button collapses the dock to a single row, and landscape phones start with the timeline minimised so the canvas stays usable.
+- **Gallery:** compact header keeps the version/update badge, Open File icon and New Artwork; empty state and title rows reflow; the artwork grid becomes two columns on phones; each artwork's options menu is centred in the viewport instead of clipping at the edge; footer text wraps cleanly.
+- **Modals:** New Artwork, Gestures & touch, Gestures & keyboard shortcuts, Versions & updates, Timelapse and About fit inside the visual viewport with scrollable bodies, stacked one-column layouts and touch-sized footer buttons. The New Artwork work-mode, size and background choices reflow to one or two columns.
+- **Touch devices:** coarse-pointer devices get 40 px canvas panel buttons, larger zoom/play/tool controls, always-visible frame quick actions and artwork menu buttons, and no hover-only controls.
+- **Dynamic viewport & safe areas:** studio and gallery shells use `100dvh`, with bottom safe-area padding on timeline, gallery footer, drawers and modal footers.
+
+| Touch settings dialog | Phone studio | Phone color & layers drawer |
+| --- | --- | --- |
+| ![Gestures & touch settings](docs/screenshots/touch-gestures.png) | ![Phone studio](docs/screenshots/mobile-studio.png) | ![Phone color and layers drawer](docs/screenshots/mobile-layers.png) |
+
+| Tablet portrait layer timeline | Phone Animate timeline |
+| --- | --- |
+| ![Tablet portrait layer timeline](docs/screenshots/tablet-animate.png) | ![Phone Animate timeline](docs/screenshots/mobile-animate.png) |
+
+### 8. Installable web app, versions & updates (PWA)
 
 - **Manifest & icons:** `public/manifest.webmanifest` declares `The Free 2D App` / `Free 2D`, standalone display, relative `start_url`/`scope`, theme/background colours and 192, 512 plus maskable 192/512 PNG icons. `index.html` links the manifest, icons and theme-colour / mobile / Apple web-app meta tags.
 - **Service worker:** production builds generate `sw.js` with a versioned precache (`free2d-precache-<version>-<build>`) of the app shell, icons, manifest, scripts, styles and fonts. Navigations are network-first with an offline fallback to the cached shell; versioned assets are cache-first; unknown same-origin assets are cached at runtime; `version.json` and `sw.js` are never intercepted. A new worker waits (no automatic `skipWaiting`) so the page can offer an update; activating it deletes old app caches and claims clients.
 - **Installing on an Android tablet:** open the hosted app in Chrome, tap the menu (⋮) and choose **Add to Home screen** / **Install app** (or press the **Install app** button in Versions & updates when Chrome offers the install prompt). It launches full-screen without browser chrome. On desktop Chrome/Edge, use the install icon in the address bar. On iPhone/iPad Safari, use Share → Add to Home Screen.
 - **Offline use:** after the first online load the app opens and paints, animates and edits from the local cache; artworks are already stored locally in IndexedDB. Updates are fetched the next time you are online.
-- **Versions & changelog:** the current version comes from `package.json` (`2.1.0`) and is injected at build time alongside a unique build id and build date. The changelog lives in `src/version.ts` and lists each release's title, date and highlights. Open **Versions & updates** from the gallery header version badge (`v2.1.0`), the studio main menu, or the **Changelog & updates** button in About.
+- **Versions & changelog:** the current version comes from `package.json` (`2.2.0`) and is injected at build time alongside a unique build id and build date. The changelog lives in `src/version.ts` and lists each release's title, date and highlights. Open **Versions & updates** from the gallery header version badge (`v2.1.0`), the studio main menu, or the **Changelog & updates** button in About.
 - **Check for updates:** the modal’s **Check for updates** button fetches `version.json` from the current deployment with `cache: 'no-store'`, triggers a service-worker update check, and reports one of: up to date (with current version), update available (latest version/build and release date), offline, or couldn’t reach the update server. When an update is available, **Update to …** activates the waiting service worker (`SKIP_WAITING`), reloads into the new version and removes the old cache. A waiting worker discovered passively on launch also lights up a green dot on the version badge and menu item.
 - **Release flow:** bump `version` in `package.json`, prepend a matching entry to `CHANGELOG` in `src/version.ts` (and optionally add notes to `README.md`), commit and push the source to `master`. Then run `npm run deploy` to publish the new `dist/` to the `gh-pages` branch. Each build gets a fresh build id and service-worker precache; installed apps detect it through **Check for updates** or automatically on a later launch.
 - **Live app:** https://minicookiewolf.github.io/the-free-2d-app/ — hosted on GitHub Pages from the `gh-pages` branch of `MiniCookieWolf/the-free-2d-app`.
 
-### 8. Files and export formats
+### 9. Files and export formats
 
 | Format | Notes |
 | --- | --- |
@@ -190,7 +229,7 @@ src/
     exporters.ts       WebCodecs H.264 + mp4-muxer, MediaRecorder fallback, gifenc GIF
     demo.ts            Procedural Moonlit Lake artwork: 4 animation frames + 21 timelapse stages
     types.ts           Shared types, colour helpers, project schema
-  components/          Gallery, TopBar, ToolRail/Panel, CanvasStage, ColorPanel, LayersPanel, BottomDock, modals, overlays
+  components/          Gallery, TopBar, ToolRail/Panel, CanvasStage, ColorPanel, LayersPanel, BottomDock, TouchSettingsModal, UpdatesModal, modals, overlays
   gallery.ts           IndexedDB stores: artworks + journals
   galleryService.ts    Autosave, journal persistence, recovery, gallery launch/open helpers
   store.ts             Zustand UI store
@@ -198,17 +237,17 @@ src/
   engineInstance.ts    Shared engine instance
   pwa.ts               Service-worker registration, update detection/apply, install prompt, PWA state store
   version.ts           App version/build constants + CHANGELOG entries
-  App.tsx              Gallery/studio routing, shortcuts, gesture keys, drag/drop
+  App.tsx              Gallery/studio routing, shortcuts, gesture keys, drag/drop, mobile drawer state
   styles.css           Base studio layout
-  clean-theme.css      Clean light theme, gallery styles, updates modal & PWA UI
+  clean-theme.css      Clean light theme, timeline, updates/touch modals, PWA UI & responsive mobile layout
 public/
   manifest.webmanifest PWA manifest (standalone, relative start_url/scope, icons)
   icons/               192/512 + maskable + apple-touch icon PNGs
   icon.svg             App icon source
 vite.config.ts         Relative base, version/build defines, generated sw.js + version.json + .nojekyll
 docs/
-  architecture.md      Contributor architecture notes (engine, timeline, journal, persistence, PWA, exports)
-  screenshots/         App screenshots
+  architecture.md      Contributor architecture notes (engine, timeline, touch gestures, journal, persistence, PWA, exports)
+  screenshots/         Desktop, tablet and phone app screenshots
 ```
 
 Key engineering decisions:
@@ -222,6 +261,8 @@ Key engineering decisions:
 - **Onion-skin cache.** Tinted ghost frames (past/future, 1–3 each side, custom colours/opacity) are cached per document version and drawn behind the active cel.
 - **PWA build pipeline without a runtime dependency.** A small Vite plugin in `vite.config.ts` emits `sw.js` (versioned precache list, network-first navigation with cache fallback, cache-first assets, `SKIP_WAITING` message handler) and `version.json` after each production build, while `define` injects the app version, build id and build date. `base: './'` keeps every URL relative so the same build works at a domain root or under a GitHub Pages project path. The update flow is explicit: checking reads `version.json` with `no-store`, calls `registration.update()`, waits for the new worker, and only activates it when the user chooses **Update**.
 - **Installability & offline safety.** The manifest supplies 192/512/maskable icons and standalone display; `initPwa()` in `src/pwa.ts` captures `beforeinstallprompt` for an in-app Install button, tracks online/offline and installed state, and exposes update status through a small Zustand store used by `UpdatesModal` and the version badges. Artworks remain local in IndexedDB, so the service worker only caches static app assets.
+- **Multi-touch gesture coordinator.** The engine keeps one touch session per contact group: the first finger starts the normal tool gesture; a second contact cancels that temporary gesture (restoring the original layer canvas/selection with no history or timelapse capture) and starts two-finger pan/pinch/rotate tracking with a dead zone so taps stay still. Taps are classified on the final lift (two contacts = undo, three = redo), a long-press timer on the Brush cancels the temporary mark and samples the composite for Quick Eyedropper, and an active pen pointer lets palm rejection ignore finger contacts. Every toggle and the activation delay come from the persisted `TouchGestureSettings` store.
+- **Responsive drawers with CSS-only layout.** Above 1100 px the studio keeps its three columns unchanged. At 1100 px and below, `App` starts with both side panels closed and styles the existing toolrail/left-panel/right-panel as fixed overlay drawers (with a backdrop and explicit close buttons) while the canvas takes the full width; `matchMedia` listeners reset panel state when crossing the breakpoint. Phones get a compact top bar, labelled floating panel buttons, a horizontally scrollable one-row timeline toolbar with a minimise/expand control, viewport-fitted modals and a two-column gallery. Coarse-pointer rules enlarge controls and make hover-only actions always visible.
 
 ## Verification
 
@@ -232,14 +273,16 @@ Automated Playwright/Chromium suites (headless, fresh browser contexts) cover:
 - **Suite C — autosave & demo export (11 checks):** immediate leave saves work; demo opens in Animate (4 frames, 21 timelapse stages), animation GIF/MP4, switch to Illustrate with separate layers and no timeline, PNG, v2 project download, onion popover, local gallery listing.
 - **Suite D — layer tracks (Flash-style) timeline (116 checks):** New Artwork Layer tracks option; layer rows/keyframes on creation; timelapse capture + undo/redo while painting keyframes; add layer row; F5 insert frame; F6 insert keyframe (own independent layer canvas); F7 blank keyframe; held-frame editing edits the owning keyframe; Shift+F6 clear keyframe → held frame; toolbar Keyframe/Blank/Clear/Frame buttons; undo/redo of all keyframe actions; double-click held cell inserts keyframe; row rename, visibility eye, lock, move up/down, duplicate (copy-on-write), merge down (lossless composite), delete row, delete frame column; playback/P key; onion popover; layer-mode GIF/MP4/PNG exports; `.f2d` with `layerTimeline` (no duplicated frames), IndexedDB metadata, reload persistence, reopen + `.f2d` round-trip with identical composites; switching to Frames preserves every composite and is undoable/redoable; demo frame strip → 6 layer rows × 4 keyframes preserving composites; updated shortcut sheet, About copy and forbidden-name scan.
 - **Edge D — conversion & persistence edge cases (15 checks):** frame strip → layer tracks when layers differ between frames (missing layers become blank keyframes, composites preserved, undo restores original frame sets); saving an artwork while in the Illustrate workspace keeps hidden layer-timeline state, reopening restores Illustrate without timeline, switching to Animate restores layer timeline and identical animation composites.
-- **PWA suite (34 checks, run against production builds served under a GitHub-Pages-style `/the-free-2d-app/` subpath):** relative manifest/link resolution, theme + mobile/Apple meta tags, manifest fields and all four icons (real PNG dimensions), service-worker scope and activation, versioned precache contents, `version.json` build, Chrome CDP manifest parse and zero installability errors, gallery version badge, Versions & updates modal content (installed version/build, 2 changelog releases, current badge, install guidance), Check for updates → up to date, offline reload from cache, offline modal state and offline check result, reconnect → up to date, switching the server to a newer build → update available with build details, Update now → reload, only the new cache remains, new worker controls the page, modal reports the new build and no further update action.
-- `tsc --noEmit` and `vite build` pass; production smoke tested (empty gallery, brush + eraser pixels via real UI, gallery persistence after reload) plus production layer-timeline UI checks.
-- Total: **302 automated checks** across six fresh-context suites.
+- **Suite E — touchscreen gestures & responsive layouts (86 checks):** touch setup with drawers closed by default; two-finger tap undo (pixels + timelapse capture) and three-finger tap redo; second-finger cancel drawing (no pixels, history, timelapse or undo/redo side effects); two-finger pan, pinch zoom and circular rotate; long-press Quick Eyedropper with confirmation, mark discard and second-finger cancel; Gestures & touch dialog toggles, 1.5 s activation-time slider behaviour, disabled slider while off, localStorage persistence across reload, Reset to defaults, View rotation off (with pan still working), Undo/Redo tap toggles off while keyboard shortcuts still work; stylus palm rejection on/off with pen-to-finger takeover; phone 360×800 gallery/header/modals/Tools & Color & Layers drawers/close buttons/backdrop/menu/Animate dock collapse-expand/add-frame/card menu; phone landscape 800×360 auto-minimised timeline and compact top bar; tablet portrait 768×1024 layer-timeline layout and overlays; tablet landscape 1280×800 three-column layout with horizontal touch-friendly Tools / Color & Layers buttons and single-line layer heading; zero horizontal overflow at every size.
+- **PWA suite (34 checks, run against production builds served under a GitHub-Pages-style `/the-free-2d-app/` subpath):** relative manifest/link resolution, theme + mobile/Apple meta tags, manifest fields and all four icons (real PNG dimensions), service-worker scope and activation, versioned precache contents, `version.json` build, Chrome CDP manifest parse and zero installability errors, gallery version badge, Versions & updates modal content (installed version/build, 3 changelog releases, current badge, install guidance), Check for updates → up to date, offline reload from cache, offline modal state and offline check result, reconnect → up to date, switching the server to a newer build → update available with build details, Update now → reload, only the new cache remains, new worker controls the page, modal reports the new build and no further update action.
+- `tsc --noEmit` and `npm run build` pass; production smoke tested (empty gallery, brush + eraser pixels via real UI, gallery persistence after reload) plus production layer-timeline UI checks.
+- Total: **388 automated checks** across seven fresh-context suites.
 
 ## Known limitations
 
 - Local gallery data lives in this browser's IndexedDB; clearing site data removes it. Use **Download .f2d** for backups. There is no cloud sync or account system.
-- This build is desktop-oriented (mouse/pen/touch pointer input, 1280×720 and up); mobile layouts are responsive but not the primary target.
+- The studio is responsive from desktop down to phones: phone portrait/landscape, tablet portrait/landscape and desktop layouts are covered by automated tests at 360×800, 800×360, 768×1024, 1024×768 and 1280×800. Canvas performance on very large artworks still depends on the device's browser and CPU. Touch gestures are implemented with Pointer Events, so they need a modern browser (Chrome/Edge/Firefox/Safari); system-level edge swipes and iOS Safari multitasking gestures are outside the app's control.
+- Touch tuning: two-/three-finger taps accept up to 14 px of finger movement within a 520 ms window after the second finger lands; a second finger arriving more than 150 ms into a drawing gesture cancels the stroke without triggering undo. Quick Eyedropper long-press applies to the Brush tool with touch input and can be adjusted from 0.1 s to 2.0 s. Stylus barrel buttons, squeeze gestures and hover previews are not mapped by the app (right-click Quick Eyedropper, pressure and the `Ctrl+Alt` brush-size drag continue to work).
 - The smudge tool carries sampled colour rather than displacing pixels; wet-media effects remain approximated with textured/soft tips.
 - Not included: effects/filter gallery, materials library, multi-ruler guides beyond Mirror X, audio tracks, vector/3D/adjustment layer types, AI features, or a mobile app.
 - GIF export is limited to 256 colours per frame (no dithering). Timelapse capture size is capped at 1280 px on the long edge.

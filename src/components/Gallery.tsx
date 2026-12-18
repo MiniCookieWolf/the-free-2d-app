@@ -248,16 +248,16 @@ export function Gallery() {
             title="Versions, changelog & app updates"
           >
             <RefreshCw size={15} />
-            <span>v{APP_VERSION}</span>
+            <span className="btn-label btn-label-version">v{APP_VERSION}</span>
             {updateReady && <span className="update-dot" aria-label="Update available" title="Update available" />}
           </button>
           <button type="button" className="btn btn-soft" onClick={() => fileRef.current?.click()}>
             <FolderOpen size={16} />
-            Open File
+            <span className="btn-label btn-label-open">Open File</span>
           </button>
           <button type="button" className="btn btn-primary" onClick={() => openModal({ type: 'new' })}>
             <Plus size={17} />
-            New Artwork
+            <span className="btn-label btn-label-new">New Artwork</span>
           </button>
         </div>
       </header>
@@ -285,11 +285,11 @@ export function Gallery() {
             <div className="gallery-empty-actions">
               <button type="button" className="btn btn-primary btn-large" onClick={() => openModal({ type: 'new' })}>
                 <Plus size={18} />
-                New Artwork
+                <span>New Artwork</span>
               </button>
               <button type="button" className="btn btn-soft btn-large" onClick={() => fileRef.current?.click()}>
                 <FolderOpen size={17} />
-                Open File
+                <span>Open File</span>
               </button>
             </div>
             <button type="button" className="gallery-demo-link" onClick={launchDemo}>

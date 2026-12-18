@@ -12,8 +12,10 @@ import type {
   ShapeSettings,
   SmudgeSettings,
   TimelapseStats,
+  TouchGestureSettings,
   ViewInfo,
 } from './engine/types';
+import { DEFAULT_TOUCH_SETTINGS } from './engine/types';
 import type { BusyState, StudioMode, ToastTone, ToolId } from './engine/StudioEngine';
 import { brushFromPreset } from './engine/brushes';
 import type { GalleryArtworkRecord } from './gallery';
@@ -25,7 +27,8 @@ export type ModalState =
   | { type: 'text'; x: number; y: number }
   | { type: 'shortcuts' }
   | { type: 'about' }
-  | { type: 'updates' };
+  | { type: 'updates' }
+  | { type: 'touch' };
 
 /** What the studio should load when its canvas mounts. */
 export type LaunchAction =
@@ -49,6 +52,7 @@ export interface StudioState {
   brush: BrushSettings;
   eraser: EraserSettings;
   smudge: SmudgeSettings;
+  touchSettings: TouchGestureSettings;
   bucket: BucketSettings;
   gradient: GradientSettings;
   shape: ShapeSettings;
@@ -66,6 +70,7 @@ export interface StudioState {
   busy: BusyState | null;
   toasts: ToastItem[];
   panels: { left: boolean; right: boolean };
+  timelineCollapsed: boolean;
 
   setScreen: (screen: 'gallery' | 'studio') => void;
   setLaunch: (launch: LaunchAction | null) => void;
@@ -75,6 +80,8 @@ export interface StudioState {
   selectPreset: (id: string) => void;
   setEraser: (patch: Partial<EraserSettings>) => void;
   setSmudge: (patch: Partial<SmudgeSettings>) => void;
+  setTouchSettings: (patch: Partial<TouchGestureSettings>) => void;
+  resetTouchSettings: () => void;
   setBucket: (patch: Partial<BucketSettings>) => void;
   setGradient: (patch: Partial<GradientSettings>) => void;
   setShape: (patch: Partial<ShapeSettings>) => void;
@@ -88,9 +95,45 @@ export interface StudioState {
   pushToast: (message: string, tone?: ToastTone) => void;
   dismissToast: (id: number) => void;
   togglePanel: (side: 'left' | 'right') => void;
+  toggleTimelineCollapsed: () => void;
 }
 
 let toastSeq = 0;
+
+const TOUCH_SETTINGS_KEY = 'free2d-touch-settings-v1';
+
+function clampDelay(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_TOUCH_SETTINGS.quickEyedropperDelay;
+  return Math.max(0.1, Math.min(2, Math.round(n * 10) / 10));
+}
+
+function loadTouchSettings(): TouchGestureSettings {
+  try {
+    if (typeof localStorage === 'undefined') return { ...DEFAULT_TOUCH_SETTINGS };
+    const raw = localStorage.getItem(TOUCH_SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_TOUCH_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<TouchGestureSettings>;
+    return {
+      twoFingerUndo: parsed.twoFingerUndo !== false,
+      threeFingerRedo: parsed.threeFingerRedo !== false,
+      twoFingerRotate: parsed.twoFingerRotate !== false,
+      quickEyedropper: parsed.quickEyedropper !== false,
+      quickEyedropperDelay: clampDelay(parsed.quickEyedropperDelay),
+      palmRejection: parsed.palmRejection !== false,
+    };
+  } catch {
+    return { ...DEFAULT_TOUCH_SETTINGS };
+  }
+}
+
+function persistTouchSettings(settings: TouchGestureSettings) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(TOUCH_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    /* storage unavailable */
+  }
+}
 
 function sameRGB(a: ColorValue, b: ColorValue) {
   return Math.round(a.r) === Math.round(b.r) && Math.round(a.g) === Math.round(b.g) && Math.round(a.b) === Math.round(b.b);
@@ -114,6 +157,7 @@ export const useStudio = create<StudioState>((set, get) => ({
     pressureOpacity: false,
   },
   smudge: { size: 42, strength: 0.65 },
+  touchSettings: loadTouchSettings(),
   bucket: { tolerance: 18, contiguous: true },
   gradient: { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 },
   shape: { kind: 'line', mode: 'stroke', strokeWidth: 6, opacity: 1 },
@@ -131,6 +175,7 @@ export const useStudio = create<StudioState>((set, get) => ({
   busy: null,
   toasts: [],
   panels: { left: true, right: true },
+  timelineCollapsed: false,
 
   setScreen: (screen) => set({ screen }),
   setLaunch: (launch) => set({ launch }),
@@ -140,6 +185,21 @@ export const useStudio = create<StudioState>((set, get) => ({
   selectPreset: (id) => set({ brush: brushFromPreset(id), activeTool: 'brush' }),
   setEraser: (patch) => set((s) => ({ eraser: { ...s.eraser, ...patch } })),
   setSmudge: (patch) => set((s) => ({ smudge: { ...s.smudge, ...patch } })),
+  setTouchSettings: (patch) =>
+    set((s) => {
+      const next: TouchGestureSettings = {
+        ...s.touchSettings,
+        ...patch,
+        quickEyedropperDelay: clampDelay(patch.quickEyedropperDelay ?? s.touchSettings.quickEyedropperDelay),
+      };
+      persistTouchSettings(next);
+      return { touchSettings: next };
+    }),
+  resetTouchSettings: () => {
+    const next = { ...DEFAULT_TOUCH_SETTINGS };
+    persistTouchSettings(next);
+    set({ touchSettings: next });
+  },
   setBucket: (patch) => set((s) => ({ bucket: { ...s.bucket, ...patch } })),
   setGradient: (patch) => set((s) => ({ gradient: { ...s.gradient, ...patch } })),
   setShape: (patch) => set((s) => ({ shape: { ...s.shape, ...patch } })),
@@ -174,4 +234,5 @@ export const useStudio = create<StudioState>((set, get) => ({
   },
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
   togglePanel: (side) => set((s) => ({ panels: { ...s.panels, [side]: !s.panels[side] } })),
+  toggleTimelineCollapsed: () => set((s) => ({ timelineCollapsed: !s.timelineCollapsed })),
 }));

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
 import { engine } from './bridge';
 import { BottomDock } from './components/BottomDock';
 import { CanvasStage } from './components/CanvasStage';
@@ -12,6 +13,7 @@ import { TimelapseModal } from './components/TimelapseModal';
 import { ToolPanel } from './components/ToolPanel';
 import { ToolRail, TOOLS } from './components/ToolRail';
 import { TopBar } from './components/TopBar';
+import { TouchSettingsModal } from './components/TouchSettingsModal';
 import { UpdatesModal } from './components/UpdatesModal';
 import type { ToolId } from './engine/StudioEngine';
 import { leaveStudioToGallery, saveCurrentToGallery } from './galleryService';
@@ -58,6 +60,8 @@ export default function App() {
   const brush = useStudio((s) => s.brush);
   const eraser = useStudio((s) => s.eraser);
   const smudge = useStudio((s) => s.smudge);
+  const touchSettings = useStudio((s) => s.touchSettings);
+  const togglePanel = useStudio((s) => s.togglePanel);
   const bucket = useStudio((s) => s.bucket);
   const gradient = useStudio((s) => s.gradient);
   const shape = useStudio((s) => s.shape);
@@ -75,6 +79,7 @@ export default function App() {
   useEffect(() => engine.setBrush(brush), [brush]);
   useEffect(() => engine.setEraser(eraser), [eraser]);
   useEffect(() => engine.setSmudge(smudge), [smudge]);
+  useEffect(() => engine.setTouchSettings(touchSettings), [touchSettings]);
   useEffect(() => engine.setBucket(bucket), [bucket]);
   useEffect(() => engine.setGradient(gradient), [gradient]);
   useEffect(() => engine.setShape(shape), [shape]);
@@ -90,6 +95,30 @@ export default function App() {
     }, 90);
     return () => window.clearTimeout(t);
   }, [mode]);
+
+  /* Compact screens: side panels become overlay drawers and start closed. */
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 1100px)');
+    if (mq.matches) useStudio.setState({ panels: { left: false, right: false } });
+    const onChange = (ev: MediaQueryListEvent) => {
+      useStudio.setState({ panels: ev.matches ? { left: false, right: false } : { left: true, right: true } });
+    };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  /* Landscape phones / very short viewports start with the timeline minimised. */
+  useEffect(() => {
+    if (window.matchMedia('(max-height: 520px) and (max-width: 1100px)').matches) {
+      useStudio.setState({ timelineCollapsed: true });
+    }
+  }, []);
+
+  const closeMobileDrawers = useCallback(() => {
+    const st = useStudio.getState();
+    if (st.panels.left) st.togglePanel('left');
+    if (st.panels.right) st.togglePanel('right');
+  }, []);
 
   /* Canvas gestures and shortcuts */
   useEffect(() => {
@@ -348,6 +377,9 @@ export default function App() {
       <TopBar onBack={handleBack} onImportImage={openImagePicker} />
 
       <div className={`workspace ${panels.left ? '' : 'no-left'} ${panels.right ? '' : 'no-right'}`}>
+        {panels.left || panels.right ? (
+          <button type="button" className="panel-backdrop" aria-label="Close panels" tabIndex={-1} onClick={closeMobileDrawers} />
+        ) : null}
         {panels.left && (
           <>
             <ToolRail />
@@ -363,6 +395,28 @@ export default function App() {
             <ColorPanel />
             <LayersPanel />
           </aside>
+        )}
+        {panels.left && (
+          <button
+            type="button"
+            className="drawer-close drawer-close-left"
+            aria-label="Close tools panel"
+            title="Close tools panel"
+            onClick={() => togglePanel('left')}
+          >
+            <X size={18} />
+          </button>
+        )}
+        {panels.right && (
+          <button
+            type="button"
+            className="drawer-close drawer-close-right"
+            aria-label="Close color and layers panel"
+            title="Close color and layers panel"
+            onClick={() => togglePanel('right')}
+          >
+            <X size={18} />
+          </button>
         )}
       </div>
 
@@ -390,6 +444,7 @@ export default function App() {
       <ShortcutsModal />
       <AboutModal />
       <UpdatesModal />
+      <TouchSettingsModal />
       <BusyOverlay />
       <Toasts />
 

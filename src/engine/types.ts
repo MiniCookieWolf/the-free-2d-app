@@ -183,6 +183,31 @@ export interface OnionSettings {
 
 export type PlayMode = 'loop' | 'pingpong' | 'once';
 
+/** Touchscreen canvas gesture settings (mirrors the reference app's gesture toggles). */
+export interface TouchGestureSettings {
+  /** Tap the canvas with two fingers to undo. */
+  twoFingerUndo: boolean;
+  /** Tap the canvas with three fingers to redo. */
+  threeFingerRedo: boolean;
+  /** Allow two-finger rotation of the canvas view. Two-finger pan/pinch stay enabled. */
+  twoFingerRotate: boolean;
+  /** Hold a finger on the canvas with the Brush tool to pick a color (Quick Eyedropper). */
+  quickEyedropper: boolean;
+  /** Seconds to hold before Quick Eyedropper activates (0.1 – 2.0). */
+  quickEyedropperDelay: number;
+  /** Ignore finger touches while a stylus/pen is drawing. */
+  palmRejection: boolean;
+}
+
+export const DEFAULT_TOUCH_SETTINGS: TouchGestureSettings = {
+  twoFingerUndo: true,
+  threeFingerRedo: true,
+  twoFingerRotate: true,
+  quickEyedropper: true,
+  quickEyedropperDelay: 0.5,
+  palmRejection: true,
+};
+
 export interface DocInfo {
   id: string;
   name: string;

@@ -1,10 +1,11 @@
-import { BLEND_MODES, clamp, cloneCanvas, colorToCss } from './types';
+import { BLEND_MODES, DEFAULT_TOUCH_SETTINGS, clamp, cloneCanvas, colorToCss, rgbToHex } from './types';
 import type {
   BlendMode,
   BrushSettings,
   BucketSettings,
   ColorValue,
   DocInfo,
+  TouchGestureSettings,
   EraserSettings,
   EyedropperSettings,
   FrameInfo,
@@ -325,6 +326,48 @@ type Gesture =
   | ZoomDragGesture
   | ResizeBrushGesture;
 
+/** One active touch contact on the canvas. */
+interface TouchTrack {
+  id: number;
+  x: number;
+  y: number;
+  startX: number;
+  startY: number;
+  maxDist: number;
+}
+
+/** Two-finger navigation transform tracked between pointer events. */
+interface TouchNav {
+  idA: number;
+  idB: number;
+  startMidX: number;
+  startMidY: number;
+  startDist: number;
+  startAngle: number;
+  lastMidX: number;
+  lastMidY: number;
+  lastDist: number;
+  lastAngle: number;
+  active: boolean;
+}
+
+/** Multi-touch bookkeeping for one continuous set of fingers on the canvas. */
+interface TouchSession {
+  points: Map<number, TouchTrack>;
+  maxCount: number;
+  maxMove: number;
+  startedAt: number;
+  multiStartedAt: number | null;
+  nav: TouchNav | null;
+  moved: boolean;
+  hadLongPress: boolean;
+  longPressCandidate: boolean;
+  longPressActive: boolean;
+  primaryId: number | null;
+  canceled: boolean;
+  suppressTap: boolean;
+}
+
 type ProjectFileAny = ProjectFileData | LegacyProjectFileData
 
 const MAX_UNDO = 40;
@@ -420,6 +463,8 @@ export class StudioEngine {
   eyedropper: EyedropperSettings = { composite: true };
   primary: ColorValue = { r: 20, g: 24, b: 38, a: 1 };
   secondary: ColorValue = { r: 255, g: 107, b: 74, a: 1 };
+  /** Touchscreen navigation & shortcut preferences. */
+  touchSettings: TouchGestureSettings = { ...DEFAULT_TOUCH_SETTINGS };
 
   timelapse: TimelapseRecorder;
 
@@ -456,6 +501,9 @@ export class StudioEngine {
 
   private checkerPattern: CanvasPattern | null = null;
   private gesture: Gesture | null = null;
+  private touchSession: TouchSession | null = null;
+  private touchLongPressTimer = 0;
+  private activePenPointers = new Set<number>();
   private spaceDown = false;
   /** Held gesture keys: Z = zoom-drag, R = rotate-drag. */
   private heldKey: 'zoom' | 'rotate' | null = null;
@@ -535,6 +583,11 @@ export class StudioEngine {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     window.clearTimeout(this.antsHandle);
+    window.clearTimeout(this.touchLongPressTimer);
+    this.touchLongPressTimer = 0;
+    this.touchSession = null;
+    this.activePenPointers.clear();
+    this.gesture = null;
     window.cancelAnimationFrame(this.rafHandle);
     this.attached = false;
     this.viewCanvas = null;
@@ -1757,6 +1810,12 @@ export class StudioEngine {
     this.requestRender();
   }
 
+  setTouchSettings(patch: Partial<TouchGestureSettings>) {
+    const next = { ...this.touchSettings, ...patch };
+    next.quickEyedropperDelay = clamp(Number(next.quickEyedropperDelay) || 0.5, 0.1, 2);
+    this.touchSettings = next;
+  }
+
   setSpaceDown(down: boolean) {
     if (this.spaceDown === down) return;
     this.spaceDown = down;
@@ -2639,6 +2698,23 @@ export class StudioEngine {
   };
 
   private onPointerDown = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') {
+      this.onTouchPointerDown(e);
+      return;
+    }
+    if (e.pointerType === 'pen') {
+      this.activePenPointers.add(e.pointerId);
+      // A stylus always takes over from any fingers resting on the canvas.
+      if (this.touchSession) {
+        this.clearTouchLongPressTimer();
+        this.cancelActiveGesture();
+        this.touchSession = null;
+      }
+    }
+    this.startPrimaryPointer(e);
+  };
+
+  private startPrimaryPointer(e: PointerEvent) {
     const canvas = this.viewCanvas;
     if (!canvas || this.playback.playing) return;
     if (this.gesture) return;
@@ -2748,9 +2824,259 @@ export class StudioEngine {
       default:
         break;
     }
-  };
+  }
+
+  /* ---------------- Touchscreen navigation & shortcuts ---------------- */
+
+  private clearTouchLongPressTimer() {
+    if (this.touchLongPressTimer) {
+      window.clearTimeout(this.touchLongPressTimer);
+      this.touchLongPressTimer = 0;
+    }
+  }
+
+  private updateTouchPoint(session: TouchSession, track: TouchTrack, x: number, y: number) {
+    track.x = x;
+    track.y = y;
+    const dist = Math.hypot(x - track.startX, y - track.startY);
+    if (dist > track.maxDist) track.maxDist = dist;
+    if (track.maxDist > session.maxMove) session.maxMove = track.maxDist;
+  }
+
+  private normAngle(delta: number): number {
+    while (delta > Math.PI) delta -= Math.PI * 2;
+    while (delta < -Math.PI) delta += Math.PI * 2;
+    return delta;
+  }
+
+  private onTouchPointerDown(e: PointerEvent) {
+    const canvas = this.viewCanvas;
+    if (!canvas || this.playback.playing) return;
+    // Stylus palm rejection: while a pen is drawing, fingers do not paint or navigate.
+    if (this.touchSettings.palmRejection && this.activePenPointers.size > 0) {
+      e.preventDefault();
+      return;
+    }
+    e.preventDefault();
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (this.touchSession) {
+      this.addTouchContact(e);
+      return;
+    }
+    if (this.gesture) {
+      // With palm rejection off, a finger can take over and cancel a stylus stroke.
+      if (this.activePenPointers.size > 0) this.cancelActiveGesture();
+      else return;
+    }
+    const now = performance.now();
+    this.touchSession = {
+      points: new Map(),
+      maxCount: 1,
+      maxMove: 0,
+      startedAt: now,
+      multiStartedAt: null,
+      nav: null,
+      moved: false,
+      hadLongPress: false,
+      longPressCandidate: false,
+      longPressActive: false,
+      primaryId: e.pointerId,
+      canceled: false,
+      suppressTap: false,
+    };
+    const track: TouchTrack = { id: e.pointerId, x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, maxDist: 0 };
+    this.touchSession.points.set(e.pointerId, track);
+    this.startPrimaryPointer(e);
+    const started = this.gesture as Gesture | null;
+    // Long-press Quick Eyedropper (Brush tool only, while the temporary stroke is active).
+    if (
+      this.touchSettings.quickEyedropper &&
+      this.activeTool === 'brush' &&
+      started &&
+      started.kind === 'stroke' &&
+      started.pointerId === e.pointerId
+    ) {
+      this.touchSession.longPressCandidate = true;
+      const delayMs = Math.round(clamp(this.touchSettings.quickEyedropperDelay, 0.1, 2) * 1000);
+      this.touchLongPressTimer = window.setTimeout(() => this.activateTouchLongPress(e.pointerId), delayMs);
+    }
+  }
+
+  private addTouchContact(e: PointerEvent) {
+    const s = this.touchSession;
+    if (!s) return;
+    const track: TouchTrack = { id: e.pointerId, x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, maxDist: 0 };
+    s.points.set(e.pointerId, track);
+    s.maxCount = Math.max(s.maxCount, s.points.size);
+    if (s.points.size < 2) return;
+    // A second finger cancels a pending/active Quick Eyedropper & the first finger's drawing gesture.
+    const wasEyedropperActive = s.longPressActive;
+    this.clearTouchLongPressTimer();
+    s.longPressCandidate = false;
+    s.longPressActive = false;
+    if (wasEyedropperActive) s.hadLongPress = true;
+    if (s.points.size === 2) {
+      const now = performance.now();
+      s.multiStartedAt = now;
+      s.primaryId = null;
+      if (this.gesture) {
+        // A finger that has already been drawing for a moment is being cancelled
+        // by a second-finger tap ("cancel drawing"), not starting a two-finger tap undo.
+        if (now - s.startedAt > 150) s.suppressTap = true;
+        this.cancelActiveGesture();
+      }
+      this.startTouchNav(s);
+    }
+  }
+
+  private startTouchNav(session: TouchSession) {
+    const pts = Array.from(session.points.values());
+    if (pts.length < 2) return;
+    const a = pts[0];
+    const b = pts[1];
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    session.nav = {
+      idA: a.id,
+      idB: b.id,
+      startMidX: midX,
+      startMidY: midY,
+      startDist: dist,
+      startAngle: angle,
+      lastMidX: midX,
+      lastMidY: midY,
+      lastDist: dist,
+      lastAngle: angle,
+      active: false,
+    };
+  }
+
+  private updateTouchNav(session: TouchSession) {
+    const nav = session.nav;
+    if (!nav) return;
+    const a = session.points.get(nav.idA);
+    const b = session.points.get(nav.idB);
+    if (!a || !b) return;
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+    const angle = Math.atan2(b.y - a.y, b.x - a.x);
+    const allowRotate = this.touchSettings.twoFingerRotate;
+    if (!nav.active) {
+      const moved = Math.hypot(midX - nav.startMidX, midY - nav.startMidY);
+      const scaleChange = Math.abs(dist / nav.startDist - 1);
+      const rotChange = Math.abs(this.normAngle(angle - nav.startAngle));
+      // Small dead zone keeps two/three-finger taps from nudging the view.
+      if (moved < 8 && scaleChange < 0.08 && (!allowRotate || rotChange < 0.09)) return;
+      nav.active = true;
+      session.moved = true;
+    }
+    const dx = midX - nav.lastMidX;
+    const dy = midY - nav.lastMidY;
+    if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+      this.panBy(dx, dy);
+      nav.lastMidX = midX;
+      nav.lastMidY = midY;
+    }
+    if (Math.abs(dist - nav.lastDist) > 0.01) {
+      const factor = clamp(dist / Math.max(1, nav.lastDist), 0.5, 2);
+      if (Math.abs(factor - 1) > 0.0008) this.zoomAt(midX, midY, factor);
+      nav.lastDist = dist;
+    }
+    if (allowRotate) {
+      const da = this.normAngle(angle - nav.lastAngle);
+      if (Math.abs(da) > 0.0005) this.rotateAt(midX, midY, da);
+    }
+    nav.lastAngle = angle;
+  }
+
+  private activateTouchLongPress(pointerId: number) {
+    this.touchLongPressTimer = 0;
+    const s = this.touchSession;
+    if (!s || s.primaryId !== pointerId || !s.longPressCandidate) return;
+    const track = s.points.get(pointerId);
+    if (!track) return;
+    if (this.playback.playing || this.activeTool !== 'brush') {
+      s.longPressCandidate = false;
+      return;
+    }
+    const g = this.gesture;
+    if (!g || g.kind !== 'stroke' || g.pointerId !== pointerId) {
+      s.longPressCandidate = false;
+      return;
+    }
+    s.longPressCandidate = false;
+    this.cancelActiveGesture();
+    s.longPressActive = true;
+    s.hadLongPress = true;
+    const picked = this.pickColor(this.clientToDoc(track.x, track.y));
+    if (picked) {
+      this.callbacks.onToast?.(
+        `Quick Eyedropper picked ${rgbToHex(Math.round(picked.r), Math.round(picked.g), Math.round(picked.b))}.`,
+        'info',
+      );
+    }
+    this.updateCursor();
+  }
+
+  /** Discard the current gesture without committing history or a timelapse capture. */
+  private cancelActiveGesture() {
+    const g = this.gesture;
+    if (!g) return;
+    this.gesture = null;
+    let selectionChanged = false;
+    switch (g.kind) {
+      case 'stroke':
+      case 'smudge':
+      case 'shape':
+      case 'gradient':
+        g.layer.canvas = g.original;
+        break;
+      case 'select-move':
+        g.layer.canvas = g.original;
+        this.selection = { ...g.baseSel };
+        selectionChanged = true;
+        break;
+      case 'select-new':
+        this.selection = null;
+        selectionChanged = true;
+        break;
+      default:
+        break;
+    }
+    this.updateCursor();
+    if (selectionChanged) this.emitDoc();
+    this.requestRender();
+  }
 
   private onPointerMove = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') {
+      const s = this.touchSession;
+      if (s) {
+        const track = s.points.get(e.pointerId);
+        if (track) this.updateTouchPoint(s, track, e.clientX, e.clientY);
+        if (s.nav && (e.pointerId === s.nav.idA || e.pointerId === s.nav.idB)) {
+          this.updateTouchNav(s);
+          return;
+        }
+        if (s.longPressCandidate && track && track.maxDist > 10) {
+          this.clearTouchLongPressTimer();
+          s.longPressCandidate = false;
+        }
+        if (s.longPressActive) return;
+        if (s.nav) return;
+      }
+    }
+    this.handleGestureMove(e);
+  };
+
+  private handleGestureMove(e: PointerEvent) {
     const g = this.gesture;
     if (!g || g.pointerId !== e.pointerId) return;
     switch (g.kind) {
@@ -2844,9 +3170,23 @@ export class StudioEngine {
       default:
         return;
     }
-  };
+  }
 
   private onPointerUp = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') {
+      this.onTouchPointerUp(e, false);
+      return;
+    }
+    if (e.pointerType === 'pen') this.activePenPointers.delete(e.pointerId);
+    this.handleGestureEnd(e);
+    try {
+      this.viewCanvas?.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  private handleGestureEnd(e: PointerEvent) {
     const g = this.gesture;
     if (!g || g.pointerId !== e.pointerId) return;
     if (g.kind === 'stroke') {
@@ -2864,18 +3204,70 @@ export class StudioEngine {
       this.redrawGradient(g);
     }
     this.finishGesture();
+  }
+
+  private onPointerCancel = (e: PointerEvent) => {
+    if (e.pointerType === 'touch') {
+      this.onTouchPointerUp(e, true);
+      return;
+    }
+    if (e.pointerType === 'pen') this.activePenPointers.delete(e.pointerId);
+    const g = this.gesture;
+    if (!g || g.pointerId !== e.pointerId) return;
+    this.finishGesture();
+  };
+
+  private onTouchPointerUp(e: PointerEvent, canceled: boolean) {
+    const s = this.touchSession;
+    if (!s) {
+      if (this.gesture && this.gesture.pointerId === e.pointerId) {
+        if (canceled) this.cancelActiveGesture();
+        else this.handleGestureEnd(e);
+      }
+      return;
+    }
+    const track = s.points.get(e.pointerId);
+    if (track) this.updateTouchPoint(s, track, e.clientX, e.clientY);
+    if (canceled) s.canceled = true;
+    this.clearTouchLongPressTimer();
+    s.longPressCandidate = false;
+    const ownedGesture = !!this.gesture && this.gesture.pointerId === e.pointerId;
+    if (ownedGesture) {
+      if (canceled) this.cancelActiveGesture();
+      else this.handleGestureEnd(e);
+    }
+    if (s.nav && (e.pointerId === s.nav.idA || e.pointerId === s.nav.idB)) {
+      // Navigation ends once one of the two navigating fingers lifts; ignore remaining fingers.
+      s.nav = null;
+      s.primaryId = null;
+    }
+    s.points.delete(e.pointerId);
     try {
       this.viewCanvas?.releasePointerCapture(e.pointerId);
     } catch {
       /* ignore */
     }
-  };
+    if (s.points.size > 0) return;
 
-  private onPointerCancel = (e: PointerEvent) => {
-    const g = this.gesture;
-    if (!g || g.pointerId !== e.pointerId) return;
-    this.finishGesture();
-  };
+    // All fingers are up: detect two-finger undo / three-finger redo taps.
+    const elapsed = s.multiStartedAt != null ? performance.now() - s.multiStartedAt : Number.POSITIVE_INFINITY;
+    const isTap =
+      !canceled &&
+      !s.canceled &&
+      !s.moved &&
+      !s.hadLongPress &&
+      !s.suppressTap &&
+      s.maxCount >= 2 &&
+      elapsed <= 520 &&
+      s.maxMove <= 14;
+    this.touchSession = null;
+    if (!isTap) return;
+    if (s.maxCount >= 3) {
+      if (this.touchSettings.threeFingerRedo) this.redo();
+    } else if (this.touchSettings.twoFingerUndo) {
+      this.undo();
+    }
+  }
 
   private finishGesture() {
     const g = this.gesture;
@@ -3601,8 +3993,8 @@ export class StudioEngine {
 
   /* ---------------- Eyedropper ---------------- */
 
-  private pickColor(pt: Point) {
-    if (pt.x < 0 || pt.y < 0 || pt.x >= this.width || pt.y >= this.height) return;
+  private pickColor(pt: Point): ColorValue | null {
+    if (pt.x < 0 || pt.y < 0 || pt.x >= this.width || pt.y >= this.height) return null;
     const x = clamp(Math.floor(pt.x), 0, this.width - 1);
     const y = clamp(Math.floor(pt.y), 0, this.height - 1);
     let d: Uint8ClampedArray;
@@ -3613,16 +4005,17 @@ export class StudioEngine {
       d = cctx.getImageData(x, y, 1, 1).data;
     } else {
       const layer = this.getActiveLayer();
-      if (!layer) return;
+      if (!layer) return null;
       d = layer.canvas.getContext('2d')!.getImageData(x, y, 1, 1).data;
     }
     const color: ColorValue = { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
     if (color.a < 0.02) {
-      this.callbacks.onToast?.('That spot is transparent â€” try sampling an opaque pixel.', 'info');
-      return;
+      this.callbacks.onToast?.('That spot is transparent — try sampling an opaque pixel.', 'info');
+      return null;
     }
     this.primary = { ...color, a: color.a < 0.98 ? 1 : color.a };
     this.callbacks.onPickedColor?.(this.primary);
+    return { ...this.primary };
   }
 
   /* ---------------- Selection ---------------- */

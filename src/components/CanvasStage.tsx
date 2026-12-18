@@ -106,11 +106,18 @@ export function CanvasStage() {
     }
   }, [ringDiameter, zoom]);
 
+  const toggleSide = (side: 'left' | 'right') => {
+    const compact = typeof window !== 'undefined' && window.matchMedia('(max-width: 1100px)').matches;
+    const other = side === 'left' ? 'right' : 'left';
+    if (compact && !panels[side] && panels[other]) togglePanel(other);
+    togglePanel(side);
+  };
+
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const ring = ringRef.current;
     const container = containerRef.current;
     if (!ring || !container) return;
-    if (!showRing) {
+    if (!showRing || e.pointerType === 'touch') {
       ring.style.opacity = '0';
       return;
     }
@@ -143,21 +150,25 @@ export function CanvasStage() {
         <div className="stage-top-right">
           <button
             type="button"
-            className="stage-icon-toggle"
-            onClick={() => togglePanel('left')}
+            className={`stage-icon-toggle ${panels.left ? 'is-open' : ''}`}
+            onClick={() => toggleSide('left')}
             title={panels.left ? 'Hide tools panel' : 'Show tools panel'}
-            aria-label="Toggle tools panel"
+            aria-label={panels.left ? 'Hide tools panel' : 'Show tools panel'}
+            aria-expanded={panels.left}
           >
-            <PanelLeft size={15} />
+            <PanelLeft size={16} />
+            <span className="stage-toggle-label">Tools</span>
           </button>
           <button
             type="button"
-            className="stage-icon-toggle"
-            onClick={() => togglePanel('right')}
+            className={`stage-icon-toggle ${panels.right ? 'is-open' : ''}`}
+            onClick={() => toggleSide('right')}
             title={panels.right ? 'Hide color & layers panel' : 'Show color & layers panel'}
-            aria-label="Toggle color and layers panel"
+            aria-label={panels.right ? 'Hide color and layers panel' : 'Show color and layers panel'}
+            aria-expanded={panels.right}
           >
-            <PanelRight size={15} />
+            <PanelRight size={16} />
+            <span className="stage-toggle-label">Color &amp; Layers</span>
           </button>
         </div>
 

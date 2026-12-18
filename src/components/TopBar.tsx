@@ -14,6 +14,7 @@ import {
   Redo2,
   RefreshCw,
   Save,
+  Smartphone,
   Undo2,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -148,9 +149,10 @@ export function TopBar({ onBack, onImportImage }: { onBack: () => void; onImport
             className={`mode-tab ${mode === 'illustrate' ? 'is-active' : ''}`}
             onClick={() => setMode('illustrate')}
             title="Illustration layers"
+            aria-label="Illustrate"
           >
             <Brush size={15} />
-            Illustrate
+            <span className="mode-tab-label">Illustrate</span>
           </button>
           <button
             type="button"
@@ -159,9 +161,10 @@ export function TopBar({ onBack, onImportImage }: { onBack: () => void; onImport
             className={`mode-tab ${mode === 'animate' ? 'is-active' : ''}`}
             onClick={() => setMode('animate')}
             title="Animation timeline with its own layers per frame"
+            aria-label="Animate"
           >
             <Clapperboard size={15} />
-            Animate
+            <span className="mode-tab-label">Animate</span>
             {animationReady && <span className="mode-count">{frameCount}</span>}
           </button>
         </div>
@@ -196,8 +199,8 @@ export function TopBar({ onBack, onImportImage }: { onBack: () => void; onImport
             aria-expanded={exportPop.open}
           >
             <Download size={16} />
-            Export
-            <ChevronDown size={14} className={exportPop.open ? 'rotate-180' : ''} />
+            <span className="export-label">Export</span>
+            <ChevronDown size={14} className={`export-caret ${exportPop.open ? 'rotate-180' : ''}`} />
           </button>
           {exportPop.open && (
             <div className="popover export-menu" role="menu">
@@ -296,6 +299,22 @@ export function TopBar({ onBack, onImportImage }: { onBack: () => void; onImport
                 <span className="menu-text">
                   <strong>Save to My Gallery</strong>
                   <small>Stored locally on this device</small>
+                </span>
+              </button>
+              <button
+                type="button"
+                className="menu-item"
+                onClick={() => {
+                  menuPop.close();
+                  openModal({ type: 'touch' });
+                }}
+              >
+                <span className="menu-icon">
+                  <Smartphone size={16} />
+                </span>
+                <span className="menu-text">
+                  <strong>Gestures &amp; touch…</strong>
+                  <small>Two-finger undo, rotation, Quick Eyedropper, palm rejection</small>
                 </span>
               </button>
               <button

@@ -12,6 +12,13 @@ interface ShortcutRow {
 }
 
 const CANVAS_KEYS: ShortcutRow[] = [
+  { keys: 'Two Fingers', label: 'Move canvas (touch drag)' },
+  { keys: 'Two Fingers', label: 'Zoom canvas (touch pinch · mouse wheel)' },
+  { keys: 'Two Fingers', label: 'Rotate canvas (touch circle)' },
+  { keys: 'Two Fingers', label: 'Undo (touch tap)' },
+  { keys: 'Three Fingers', label: 'Redo (touch tap)' },
+  { keys: 'Long Press', label: 'Quick Eyedropper with Brush (touch)' },
+  { keys: 'Second Finger', label: 'Cancel the current drawing (touch)' },
   { keys: 'Space + Drag', label: 'Move canvas' },
   { keys: 'Alt + Space + Drag  or  Z + Drag', label: 'Zoom canvas (mouse: wheel)' },
   { keys: 'Shift + Space + Drag  or  R + Drag', label: 'Rotate canvas (mouse: Shift + wheel)' },
@@ -100,6 +107,7 @@ function ShortcutList({ title, rows }: { title: string; rows: ShortcutRow[] }) {
 export function ShortcutsModal() {
   const modal = useStudio((s) => s.modal);
   const closeModal = useStudio((s) => s.closeModal);
+  const openModal = useStudio((s) => s.openModal);
   if (modal?.type !== 'shortcuts') return null;
   return (
     <Modal
@@ -114,6 +122,9 @@ export function ShortcutsModal() {
             <span>Tip: open this list any time with Shift + /.</span>
           </div>
           <div className="foot-actions">
+            <button type="button" className="btn btn-soft" onClick={() => openModal({ type: 'touch' })}>
+              Touch settings
+            </button>
             <button type="button" className="btn btn-primary" onClick={closeModal}>
               Got it
             </button>
@@ -182,7 +193,9 @@ export function AboutModal() {
             <p>
               My Gallery, autosave, timelapse journals and recovery data live in this browser’s local storage. Nothing is uploaded, and
               there are no accounts or tracking. You can also open and download portable <strong>.f2d</strong> project files, or install
-              the app to your home screen for full-screen, offline use.
+              the app to your home screen for full-screen, offline use. On a touchscreen, use two fingers to pan, pinch, rotate or tap
+              to undo, three fingers to tap redo, long-press with the Brush for Quick Eyedropper, and adjust these under Gestures &amp;
+              touch.
             </p>
           </div>
           <div>

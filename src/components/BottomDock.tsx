@@ -1,6 +1,8 @@
 import {
   ArrowLeftRight,
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
@@ -372,6 +374,8 @@ function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackStat
 function Timeline() {
   const doc = useStudio((s) => s.doc);
   const playback = useStudio((s) => s.playback);
+  const timelineCollapsed = useStudio((s) => s.timelineCollapsed);
+  const toggleTimelineCollapsed = useStudio((s) => s.toggleTimelineCollapsed);
   if (!doc) return null;
 
   const style = doc.timelineStyle ?? 'frames';
@@ -410,6 +414,15 @@ function Timeline() {
               {isLayers ? ' · layer timeline' : ''}
             </small>
           </div>
+          <IconButton
+            tip={timelineCollapsed ? 'Expand timeline' : 'Minimize timeline'}
+            tipPos="top"
+            onClick={toggleTimelineCollapsed}
+            className="tl-collapse-btn"
+            ariaLabel={timelineCollapsed ? 'Expand timeline' : 'Minimize timeline'}
+          >
+            {timelineCollapsed ? <ChevronUp size={17} /> : <ChevronDown size={17} />}
+          </IconButton>
         </div>
 
         <div className="tl-settings">
@@ -530,6 +543,7 @@ function Timeline() {
         </div>
       </div>
 
+      {!timelineCollapsed && (
       <div className="tl-body">
         <div className="tl-style-switch" role="tablist" aria-label="Timeline style">
           <button
@@ -557,6 +571,7 @@ function Timeline() {
         </div>
         {isLayers ? <LayerTimeline doc={doc} playback={playback} /> : <FrameStrip doc={doc} playback={playback} frames={frames} />}
       </div>
+      )}
     </div>
   );
 }
@@ -568,9 +583,10 @@ function Timeline() {
 export function BottomDock() {
   const mode = useStudio((s) => s.mode);
   const initialized = useStudio((s) => s.doc?.animationInitialized ?? false);
+  const collapsed = useStudio((s) => s.timelineCollapsed);
   if (mode !== 'animate' || !initialized) return null;
   return (
-    <section className="bottom-dock is-timeline">
+    <section className={`bottom-dock is-timeline ${collapsed ? 'is-collapsed' : ''}`}>
       <Timeline />
     </section>
   );
