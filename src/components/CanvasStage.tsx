@@ -1,0 +1,197 @@
+import { Maximize2, Minus, PanelLeft, PanelRight, Pause, Plus } from 'lucide-react';
+import { useEffect, useRef } from 'react';
+import { engine } from '../bridge';
+import { clamp } from '../engine/types';
+import {
+  adoptArtworkIdentity,
+  beginNewArtworkIdentity,
+  leaveStudioToGallery,
+  loadGalleryRecordWithRecovery,
+  onEngineDocChanged,
+} from '../galleryService';
+import { useStudio } from '../store';
+import { IconButton } from './ui';
+
+export function CanvasStage() {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const ringRef = useRef<HTMLDivElement>(null);
+  const ringSizeRef = useRef(12);
+
+  const activeTool = useStudio((s) => s.activeTool);
+  const brushSize = useStudio((s) => s.brush.size);
+  const eraserSize = useStudio((s) => s.eraser.size);
+  const smudgeSize = useStudio((s) => s.smudge.size);
+  const zoom = useStudio((s) => s.view.zoom);
+  const playing = useStudio((s) => s.playback.playing);
+  const playbackFrameIndex = useStudio((s) => s.playback.frameIndex);
+  const doc = useStudio((s) => s.doc);
+  const panels = useStudio((s) => s.panels);
+  const togglePanel = useStudio((s) => s.togglePanel);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
+    const launch = useStudio.getState().launch;
+    useStudio.setState({ launch: null });
+    engine.attach(canvas, container);
+    let cancelled = false;
+
+    const start = async () => {
+      try {
+        if (!launch) {
+          beginNewArtworkIdentity();
+          engine.newProject({ name: 'Untitled artwork', width: 1280, height: 800, background: 'white', mode: 'illustrate' });
+        } else if (launch.kind === 'new') {
+          beginNewArtworkIdentity();
+          engine.newProject(launch.options);
+        } else if (launch.kind === 'demo') {
+          beginNewArtworkIdentity();
+          await engine.loadDemo();
+          if (cancelled) return;
+          useStudio.setState({ mode: 'animate' });
+        } else if (launch.kind === 'open') {
+          // Load first; only claim this gallery identity if the record (or its
+          // timelapse-journal recovery) actually succeeds.
+          const result = await loadGalleryRecordWithRecovery(launch.record);
+          if (cancelled) return;
+          if (result === 'failed') {
+            useStudio.getState().pushToast('Could not open that artwork or recover it from its timelapse journal.', 'error');
+            await leaveStudioToGallery();
+            return;
+          }
+          adoptArtworkIdentity(launch.record.id, launch.record.createdAt);
+          const animate = result === 'ok' && launch.record.mode === 'animate' && launch.record.animationInitialized;
+          useStudio.setState({ mode: animate ? 'animate' : 'illustrate' });
+          onEngineDocChanged();
+          if (launch.openTimelapse) useStudio.setState({ modal: { type: 'timelapse' } });
+        } else if (launch.kind === 'fileData') {
+          try {
+            await engine.loadProjectData(launch.project);
+          } catch (err) {
+            console.error(err);
+            useStudio.getState().pushToast('Could not open that project file — it may be damaged.', 'error');
+            await leaveStudioToGallery();
+            return;
+          }
+          if (cancelled) return;
+          beginNewArtworkIdentity();
+          useStudio.setState({ mode: engine.mode });
+          onEngineDocChanged();
+          useStudio.getState().pushToast(`Opened “${engine.title}”.`, 'success');
+        }
+        if (!cancelled) engine.fitView();
+      } catch (err) {
+        console.error(err);
+        if (!cancelled) await leaveStudioToGallery();
+      }
+    };
+    void start();
+    return () => {
+      cancelled = true;
+      engine.detach();
+    };
+  }, []);
+
+  const ringDiameter =
+    activeTool === 'brush' ? brushSize : activeTool === 'eraser' ? eraserSize : activeTool === 'smudge' ? smudgeSize : 0;
+  const showRing = ['brush', 'eraser', 'smudge'].includes(activeTool) && !playing;
+
+  useEffect(() => {
+    ringSizeRef.current = clamp(ringDiameter * zoom, 6, 900);
+    if (ringRef.current) {
+      ringRef.current.style.width = `${ringSizeRef.current}px`;
+      ringRef.current.style.height = `${ringSizeRef.current}px`;
+    }
+  }, [ringDiameter, zoom]);
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const ring = ringRef.current;
+    const container = containerRef.current;
+    if (!ring || !container) return;
+    if (!showRing) {
+      ring.style.opacity = '0';
+      return;
+    }
+    const rect = container.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const size = ringSizeRef.current;
+    ring.style.transform = `translate(${x - size / 2}px, ${y - size / 2}px)`;
+    ring.style.opacity = '1';
+  };
+
+  const onPointerLeave = () => {
+    if (ringRef.current) ringRef.current.style.opacity = '0';
+  };
+
+  return (
+    <div className="stage-wrap">
+      <div
+        className="canvas-stage"
+        ref={containerRef}
+        onPointerMove={onPointerMove}
+        onPointerLeave={onPointerLeave}
+        data-tool={activeTool}
+        data-ring={showRing ? '1' : '0'}
+      >
+        <canvas ref={canvasRef} className="view-canvas" aria-label="Artwork canvas" />
+
+        <div className="brush-ring" ref={ringRef} aria-hidden="true" />
+
+        <div className="stage-top-right">
+          <button
+            type="button"
+            className="stage-icon-toggle"
+            onClick={() => togglePanel('left')}
+            title={panels.left ? 'Hide tools panel' : 'Show tools panel'}
+            aria-label="Toggle tools panel"
+          >
+            <PanelLeft size={15} />
+          </button>
+          <button
+            type="button"
+            className="stage-icon-toggle"
+            onClick={() => togglePanel('right')}
+            title={panels.right ? 'Hide color & layers panel' : 'Show color & layers panel'}
+            aria-label="Toggle color and layers panel"
+          >
+            <PanelRight size={15} />
+          </button>
+        </div>
+
+        {playing && (
+          <div className="playing-pill">
+            <span className="playing-dot" />
+            Playing preview
+            {playbackFrameIndex != null && (
+              <span className="playing-frame">
+                {playbackFrameIndex + 1}/{doc?.frames.length ?? 1}
+              </span>
+            )}
+            <button type="button" onClick={() => engine.pausePlayback()} title="Pause preview">
+              <Pause size={13} />
+            </button>
+          </div>
+        )}
+
+        <div className="zoom-pill">
+          <IconButton tip="Zoom out" tipPos="top" onClick={() => engine.zoomBy(1 / 1.25)}>
+            <Minus size={15} />
+          </IconButton>
+          <button type="button" className="zoom-value" onClick={() => engine.resetZoom()} title="Reset to 100%">
+            {Math.round(zoom * 100)}%
+          </button>
+          <IconButton tip="Zoom in" tipPos="top" onClick={() => engine.zoomBy(1.25)}>
+            <Plus size={15} />
+          </IconButton>
+          <span className="zoom-sep" />
+          <IconButton tip="Fit to screen (0)" tipPos="top" onClick={() => engine.fitView()}>
+            <Maximize2 size={14} />
+          </IconButton>
+        </div>
+      </div>
+    </div>
+  );
+}

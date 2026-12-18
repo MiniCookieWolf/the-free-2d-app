@@ -1,0 +1,4698 @@
+import { BLEND_MODES, clamp, cloneCanvas, colorToCss } from './types';
+import type {
+  BlendMode,
+  BrushSettings,
+  BucketSettings,
+  ColorValue,
+  DocInfo,
+  EraserSettings,
+  EyedropperSettings,
+  FrameInfo,
+  GradientSettings,
+  LayerInfo,
+  LayerTrackInfo,
+  NewProjectOptions,
+  OnionSettings,
+  PlaybackState,
+  PlayMode,
+  Point,
+  ProjectFileData,
+  ProjectFrameData,
+  ProjectLayerData,
+  ProjectLayerTimelineData,
+  ProjectLayerTrackData,
+  ProjectTrackKeyframeData,
+  LegacyProjectFileData,
+  Rect,
+  TimelineStyle,
+  ShapeSettings,
+  SmudgeSettings,
+  TextOptions,
+  TimelapseStats,
+  ViewInfo,
+  WorkspaceMode,
+} from './types';
+import { makeCanvas, uid } from './types';
+import {
+  brushFromPreset,
+  drawStamp,
+  effectiveFlow,
+  effectiveRadius,
+  stampWithSymmetry,
+  styleFromBrush,
+  styleFromEraser,
+  type StampStyle,
+} from './brushes';
+import {
+  TimelapseRecorder,
+  TL_FPS,
+  TL_MAX_SIDE,
+  TL_MAX_FRAMES,
+  TL_MEMORY_BUDGET,
+  type TLFrame,
+  type TLSeedFrame,
+} from './timelapse';
+import {
+  blobToDataUrl,
+  canvasToBlob,
+  dataUrlToBlob,
+  decodeBlob,
+  downloadBlob,
+  evenSize,
+  exportGif,
+  exportVideo,
+  fitSize,
+  safeFilename,
+} from './exporters';
+import { buildDemoArtwork } from './demo';
+
+export type ToolId =
+  | 'brush'
+  | 'eraser'
+  | 'smudge'
+  | 'bucket'
+  | 'gradient'
+  | 'shape'
+  | 'text'
+  | 'eyedropper'
+  | 'select'
+  | 'hand'
+  | 'zoom';
+
+export type StudioMode = 'illustrate' | 'animate';
+export type ToastTone = 'info' | 'success' | 'error';
+
+export interface BusyState {
+  label: string;
+  progress: number;
+}
+
+export interface EngineCallbacks {
+  onDoc?: (info: DocInfo) => void;
+  onView?: (view: ViewInfo) => void;
+  onTimelapse?: (stats: TimelapseStats) => void;
+  onPlayback?: (state: PlaybackState) => void;
+  onPickedColor?: (color: ColorValue) => void;
+  onRequestText?: (pos: Point) => void;
+  onToast?: (message: string, tone?: ToastTone) => void;
+  onBusy?: (busy: BusyState | null) => void;
+  /** Fired after timelapse changes (capture, undo, redo) so a journal can be persisted. */
+  onTimelapseUpdated?: () => void;
+  /** Alt+Ctrl drag resizes the active brush from the canvas. */
+  onResizeBrush?: (size: number, tool: 'brush' | 'eraser' | 'smudge') => void;
+}
+
+interface InternalLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+  opacity: number;
+  blendMode: BlendMode;
+  locked: boolean;
+  alphaLock: boolean;
+  clipping: boolean;
+  canvas: HTMLCanvasElement;
+}
+
+interface InternalFrame {
+  id: string;
+  layers: InternalLayer[];
+  activeLayerId: string;
+}
+
+interface IllustrateSnapshot {
+  kind: 'illustrate';
+  frame: InternalFrame;
+}
+
+interface AnimateSnapshot {
+  kind: 'animate';
+  timelineStyle: TimelineStyle;
+  frames: InternalFrame[];
+  activeFrameId: string;
+  /** Layer-keyframe timeline state (present when timelineStyle === 'layers'). */
+  layerTracks?: InternalLayerTrack[];
+  layerFrameCount?: number;
+  activeTrackId?: string;
+  activeColumn?: number;
+}
+
+/** One keyframe of a layer row. It owns its own layer drawing. */
+interface TrackKeyframe {
+  id: string;
+  /** Zero-based frame column. */
+  frame: number;
+  layer: InternalLayer;
+}
+
+/**
+ * One layer row of the layer-keyframe timeline. Layer-level presentation
+ * (visibility, opacity, blend, lock, clip) applies to the whole row; each
+ * keyframe owns an independent canvas. `keyframes` is sorted by frame and
+ * always contains a keyframe at frame 0.
+ */
+interface InternalLayerTrack {
+  id: string;
+  name: string;
+  visible: boolean;
+  opacity: number;
+  blendMode: BlendMode;
+  locked: boolean;
+  alphaLock: boolean;
+  clipping: boolean;
+  keyframes: TrackKeyframe[];
+}
+
+type DocSnapshot = IllustrateSnapshot | AnimateSnapshot;
+
+interface HistoryEntry {
+  label: string;
+  state: DocSnapshot;
+  bytes: number;
+  /** Timelapse capture token for this action (null if no capture was created). */
+  token: string | null;
+  seq: number;
+}
+
+interface HistoryState {
+  undo: HistoryEntry[];
+  redo: HistoryEntry[];
+  undoBytes: number;
+  redoBytes: number;
+}
+
+interface PendingInteraction {
+  label: string;
+  prev: DocSnapshot;
+  dirty: boolean;
+}
+
+interface GestureBase {
+  pointerId: number;
+}
+
+type StrokeTool = 'brush' | 'eraser';
+
+interface StrokeGesture extends GestureBase {
+  kind: 'stroke';
+  tool: StrokeTool;
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  color: ColorValue;
+  baseSize: number;
+  opacity: number;
+  flow: number;
+  spacing: number;
+  jitter: number;
+  style: StampStyle;
+  blend: BlendMode;
+  pressureSize: boolean;
+  pressureOpacity: boolean;
+  erase: boolean;
+  alphaLock: boolean;
+  stabilizer: number;
+  // runtime
+  raw: Point;
+  smooth: Point;
+  smoothPrev: Point;
+  pressure: number;
+  targetPressure: number;
+  carry: number;
+  stampIndex: number;
+  changed: boolean;
+  dirty: boolean;
+}
+
+interface SmudgeGesture extends GestureBase {
+  kind: 'smudge';
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  last: Point;
+  carry: number;
+  carried: ColorValue;
+  size: number;
+  strength: number;
+  changed: boolean;
+}
+
+interface ShapeGesture extends GestureBase {
+  kind: 'shape';
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  start: Point;
+  end: Point;
+  shift: boolean;
+  changed: boolean;
+}
+
+interface GradientGesture extends GestureBase {
+  kind: 'gradient';
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  start: Point;
+  end: Point;
+  shift: boolean;
+  changed: boolean;
+}
+
+interface SelectNewGesture extends GestureBase {
+  kind: 'select-new';
+  start: Point;
+}
+
+interface SelectMoveGesture extends GestureBase {
+  kind: 'select-move';
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  floatCanvas: HTMLCanvasElement;
+  baseSel: Rect;
+  start: Point;
+  moved: boolean;
+}
+
+interface PanGesture extends GestureBase {
+  kind: 'pan';
+  lastX: number;
+  lastY: number;
+}
+
+interface EyedropGesture extends GestureBase {
+  kind: 'eyedrop';
+}
+
+interface RotateGesture extends GestureBase {
+  kind: 'rotate';
+  lastAngle: number;
+}
+
+interface ZoomDragGesture extends GestureBase {
+  kind: 'zoom-drag';
+  lastY: number;
+}
+
+interface ResizeBrushGesture extends GestureBase {
+  kind: 'resize-brush';
+  startX: number;
+  startSize: number;
+  tool: 'brush' | 'eraser' | 'smudge';
+}
+
+type Gesture =
+  | StrokeGesture
+  | SmudgeGesture
+  | ShapeGesture
+  | GradientGesture
+  | SelectNewGesture
+  | SelectMoveGesture
+  | PanGesture
+  | EyedropGesture
+  | RotateGesture
+  | ZoomDragGesture
+  | ResizeBrushGesture;
+
+type ProjectFileAny = ProjectFileData | LegacyProjectFileData
+
+const MAX_UNDO = 40;
+const MAX_HISTORY_BYTES = 220 * 1024 * 1024;
+const MAX_REDO = 25;
+const MAX_LAYER_FRAMES = 600;
+const MAX_LAYER_TRACKS = 64;
+const MAX_TRACK_KEYFRAMES = 1000;
+
+const DEFAULT_ONION: OnionSettings = {
+  enabled: true,
+  count: 1,
+  opacity: 0.35,
+  showPast: true,
+  showFuture: true,
+  pastColor: '#ff5d7a',
+  futureColor: '#39dcc8',
+};
+
+function normRect(a: Point, b: Point): Rect {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  return { x, y, w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+}
+
+function rectFromSel(sel: Rect, W: number, H: number): Rect {
+  const x = clamp(Math.floor(sel.x), 0, W);
+  const y = clamp(Math.floor(sel.y), 0, H);
+  const x2 = clamp(Math.ceil(sel.x + sel.w), 0, W);
+  const y2 = clamp(Math.ceil(sel.y + sel.h), 0, H);
+  return { x, y, w: Math.max(0, x2 - x), h: Math.max(0, y2 - y) };
+}
+
+function pointInRect(p: Point, r: Rect): boolean {
+  return p.x >= r.x && p.y >= r.y && p.x <= r.x + r.w && p.y <= r.y + r.h;
+}
+
+export class StudioEngine {
+  callbacks: EngineCallbacks = {};
+
+  width = 1280;
+  height = 800;
+  title = 'Untitled';
+  /** Illustration workspace layers (independent from the animation timeline). */
+  illustrationFrame: InternalFrame | null = null;
+  /** Animation timeline frames. Each frame owns its own separate layer stack. */
+  frames: InternalFrame[] = [];
+  activeFrameId = '';
+  animationInitialized = false;
+  /** Animation timeline presentation: frame strip (`frames`) or separated layer tracks (`layers`). */
+  timelineStyle: TimelineStyle = 'frames';
+  /** Layer rows for the layer-keyframe timeline, bottom -> top. Empty in frame-strip mode. */
+  layerTracks: InternalLayerTrack[] = [];
+  /** Number of frame columns in the layer-keyframe timeline. */
+  layerFrameCount = 1;
+  /** Selected layer row in the layer-keyframe timeline. */
+  activeTrackId = '';
+  /** Playhead / selected frame column in the layer-keyframe timeline. */
+  activeColumn = 0;
+  fps = 12;
+  playMode: PlayMode = 'loop';
+  onion: OnionSettings = { ...DEFAULT_ONION };
+  mode: StudioMode = 'illustrate';
+
+  /** Separate undo/redo stacks for the Illustration and Animation workspaces. */
+  hist: Record<StudioMode, HistoryState> = {
+    illustrate: { undo: [], redo: [], undoBytes: 0, redoBytes: 0 },
+    animate: { undo: [], redo: [], undoBytes: 0, redoBytes: 0 },
+  };
+  pendingInteraction: PendingInteraction | null = null;
+  private captureSeq = 0;
+
+  selection: Rect | null = null;
+  clipboard: { canvas: HTMLCanvasElement } | null = null;
+  symmetry = false;
+
+  activeTool: ToolId = 'brush';
+  brush: BrushSettings = brushFromPreset('ink');
+  eraser: EraserSettings = {
+    size: 36,
+    opacity: 1,
+    flow: 0.9,
+    hardness: 0.75,
+    spacing: 0.07,
+    stabilizer: 0.2,
+    pressureSize: true,
+    pressureOpacity: false,
+  };
+  smudge: SmudgeSettings = { size: 42, strength: 0.65 };
+  bucket: BucketSettings = { tolerance: 18, contiguous: true };
+  gradient: GradientSettings = { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 };
+  shape: ShapeSettings = { kind: 'line', mode: 'stroke', strokeWidth: 6, opacity: 1 };
+  eyedropper: EyedropperSettings = { composite: true };
+  primary: ColorValue = { r: 20, g: 24, b: 38, a: 1 };
+  secondary: ColorValue = { r: 255, g: 107, b: 74, a: 1 };
+
+  timelapse: TimelapseRecorder;
+
+  private viewCanvas: HTMLCanvasElement | null = null;
+  private viewCtx: CanvasRenderingContext2D | null = null;
+  private container: HTMLElement | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private attached = false;
+
+  private view = { scale: 1, tx: 0, ty: 0, rot: 0 };
+  private viewInitialized = false;
+
+  private docVersion = 0;
+  private antsStart = 0;
+  private rafHandle = 0;
+  private antsHandle = 0;
+  private renderQueued = false;
+
+  private compCanvas: HTMLCanvasElement | null = null;
+  private groupCanvas: HTMLCanvasElement | null = null;
+  private groupCtx: CanvasRenderingContext2D | null = null;
+  private strokeCanvas: HTMLCanvasElement | null = null;
+  private strokeCtx: CanvasRenderingContext2D | null = null;
+  private captureCanvas: HTMLCanvasElement | null = null;
+
+  private layerThumbCache = new WeakMap<HTMLCanvasElement, string>();
+  private frameThumbCache = new Map<string, { sig: string; url: string }>();
+  private canvasIds = new WeakMap<HTMLCanvasElement, number>();
+  private nextCanvasId = 1;
+
+  private ghostKey = '';
+  private ghostPast: { canvas: HTMLCanvasElement; alpha: number }[] = [];
+  private ghostFuture: { canvas: HTMLCanvasElement; alpha: number }[] = [];
+
+  private checkerPattern: CanvasPattern | null = null;
+  private gesture: Gesture | null = null;
+  private spaceDown = false;
+  /** Held gesture keys: Z = zoom-drag, R = rotate-drag. */
+  private heldKey: 'zoom' | 'rotate' | null = null;
+  private layerCounter = 1;
+  private bootstrapped = false;
+  private busyCancelFlag = false;
+  private busyDepth = 0;
+  private busyLabel = 'Workingâ€¦';
+
+  private playback = {
+    playing: false,
+    order: [] as number[],
+    pos: 0,
+    cycleStart: 0,
+    elapsed: 0,
+    lastTs: 0,
+    raf: 0,
+    frameIndex: null as number | null,
+  };
+
+  constructor() {
+    this.timelapse = new TimelapseRecorder(
+      (canvas) => this.encodeTimelapseCanvas(canvas),
+      () => {
+        this.callbacks.onTimelapse?.(this.timelapse.getStats());
+        this.callbacks.onTimelapseUpdated?.();
+      },
+    );
+    this.initBlankDoc('Untitled', 1280, 800, 'white', false);
+  }
+
+  /* ================================================================ */
+  /*  Lifecycle & attachment                                          */
+  /* ================================================================ */
+
+  attach(canvas: HTMLCanvasElement, container: HTMLElement) {
+    if (this.attached) this.detach();
+    this.viewCanvas = canvas;
+    this.viewCtx = canvas.getContext('2d', { alpha: true });
+    this.container = container;
+    this.attached = true;
+    this.viewInitialized = false;
+    this.makeChecker();
+    canvas.style.touchAction = 'none';
+    canvas.addEventListener('pointerdown', this.onPointerDown);
+    canvas.addEventListener('pointermove', this.onPointerMove);
+    canvas.addEventListener('pointerup', this.onPointerUp);
+    canvas.addEventListener('pointercancel', this.onPointerCancel);
+    canvas.addEventListener('pointerleave', this.onPointerLeave);
+    canvas.addEventListener('wheel', this.onWheel, { passive: false });
+    canvas.addEventListener('contextmenu', this.onContextMenu);
+    this.resizeObserver = new ResizeObserver(() => {
+      if (!this.attached) return;
+      if (!this.viewInitialized) this.fitView();
+      else this.requestRender();
+    });
+    this.resizeObserver.observe(container);
+    this.fitView();
+    this.updateCursor();
+    this.requestRender();
+    this.emitDoc();
+    this.callbacks.onView?.(this.getViewInfo());
+    this.callbacks.onTimelapse?.(this.timelapse.getStats());
+  }
+
+  detach() {
+    const canvas = this.viewCanvas;
+    if (canvas) {
+      canvas.removeEventListener('pointerdown', this.onPointerDown);
+      canvas.removeEventListener('pointermove', this.onPointerMove);
+      canvas.removeEventListener('pointerup', this.onPointerUp);
+      canvas.removeEventListener('pointercancel', this.onPointerCancel);
+      canvas.removeEventListener('pointerleave', this.onPointerLeave);
+      canvas.removeEventListener('wheel', this.onWheel);
+      canvas.removeEventListener('contextmenu', this.onContextMenu);
+    }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    window.clearTimeout(this.antsHandle);
+    window.cancelAnimationFrame(this.rafHandle);
+    this.attached = false;
+    this.viewCanvas = null;
+    this.viewCtx = null;
+    this.container = null;
+  }
+
+  async bootstrapDemo() {
+    if (this.bootstrapped) return;
+    this.bootstrapped = true;
+    try {
+      await this.loadDemo();
+    } catch (err) {
+      console.error(err);
+      this.callbacks.onToast?.('Could not build the demo artwork. Starting with a blank canvas.', 'error');
+      this.callbacks.onBusy?.(null);
+    }
+  }
+
+  private makeChecker() {
+    const c = makeCanvas(24, 24);
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#fbfcfe';
+    ctx.fillRect(0, 0, 24, 24);
+    ctx.fillStyle = '#e3e8ef';
+    ctx.fillRect(0, 0, 12, 12);
+    ctx.fillRect(12, 12, 12, 12);
+    this.checkerPattern = this.viewCtx?.createPattern(c, 'repeat') ?? null;
+  }
+
+  /* ================================================================ */
+  /*  Document basics                                                 */
+  /* ================================================================ */
+
+  private initBlankDoc(title: string, w: number, h: number, background: NewProjectOptions['background'], emit = true) {
+    this.width = Math.round(clamp(w, 16, 4096));
+    this.height = Math.round(clamp(h, 16, 4096));
+    this.title = title || 'Untitled';
+    this.fps = 12;
+    this.playMode = 'loop';
+    this.onion = { ...DEFAULT_ONION };
+    this.selection = null;
+    this.clipboard = null;
+    this.symmetry = false;
+    this.resetHist('illustrate');
+    this.resetHist('animate');
+    this.pendingInteraction = null;
+    this.gesture = null;
+    this.captureSeq = 0;
+    this.stopPlaybackInternal();
+    this.layerCounter = 1;
+    const layer = this.createBlankLayer(background === 'transparent' ? 'Layer 1' : 'Paper');
+    if (background === 'white') this.fillLayer(layer, '#ffffff');
+    else if (background === 'paper') this.fillLayer(layer, '#f7f3ea');
+    const frame: InternalFrame = { id: uid('fr'), layers: [layer], activeLayerId: layer.id };
+    // The illustration starts as its own layer stack. The animation timeline is
+    // created separately the first time Animate mode is entered.
+    this.illustrationFrame = frame;
+    this.frames = [];
+    this.activeFrameId = '';
+    this.animationInitialized = false;
+    this.timelineStyle = 'frames';
+    this.layerTracks = [];
+    this.layerFrameCount = 1;
+    this.activeTrackId = '';
+    this.activeColumn = 0;
+    this.frameThumbCache.clear();
+    this.docVersion++;
+    this.invalidateScratch();
+    if (emit) {
+      this.emitDoc();
+      this.requestRender();
+    }
+  }
+
+  private resetHist(mode: StudioMode) {
+    this.hist[mode] = { undo: [], redo: [], undoBytes: 0, redoBytes: 0 };
+  }
+
+  private copyFrameMeta(frame: InternalFrame): InternalFrame {
+    return { ...frame, layers: frame.layers.map((l) => ({ ...l })) };
+  }
+
+  /** Deep copy of a frame: new frame/layer ids and newly allocated canvases (or shared if requested). */
+  private cloneFrameDeep(frame: InternalFrame, shareCanvases = false): InternalFrame {
+    const idMap = new Map<string, string>();
+    const layers: InternalLayer[] = frame.layers.map((l) => {
+      const nid = uid('ly');
+      idMap.set(l.id, nid);
+      return {
+        ...l,
+        id: nid,
+        locked: false,
+        canvas: shareCanvases ? l.canvas : cloneCanvas(l.canvas),
+      };
+    });
+    return {
+      id: uid('fr'),
+      layers,
+      activeLayerId: idMap.get(frame.activeLayerId) ?? layers[layers.length - 1].id,
+    };
+  }
+
+  private createBlankAnimationFrame(background?: NewProjectOptions['background']): InternalFrame {
+    const layer = this.createBlankLayer(`Layer ${++this.layerCounter}`);
+    if (background === 'white') this.fillLayer(layer, '#ffffff');
+    else if (background === 'paper') this.fillLayer(layer, '#f7f3ea');
+    return { id: uid('fr'), layers: [layer], activeLayerId: layer.id };
+  }
+
+  /**
+   * Give the animation timeline its own layer stacks. Called the first time an
+   * illustration is switched to Animate mode: frame 1 starts as a copy of the
+   * current illustration, but from then on Illustration and Animation edit
+   * completely separate layers.
+   */
+  private initializeAnimationWorkspace(blank: boolean, background?: NewProjectOptions['background']) {
+    if (this.animationInitialized || !this.illustrationFrame) return;
+    const frame = blank ? this.createBlankAnimationFrame(background) : this.cloneFrameDeep(this.illustrationFrame);
+    this.frames = [frame];
+    this.activeFrameId = frame.id;
+    this.animationInitialized = true;
+    this.resetHist('animate');
+  }
+
+  /* ================================================================ */
+  /*  Layer-keyframe timeline helpers                                 */
+  /* ================================================================ */
+
+  /** True while editing the Animation workspace with the separated layer timeline. */
+  private inLayerTimeline(): boolean {
+    return this.mode === 'animate' && this.animationInitialized && this.timelineStyle === 'layers';
+  }
+
+  private getAnimationFrameCount(): number {
+    if (!this.animationInitialized) return 1;
+    if (this.timelineStyle === 'layers') return clamp(this.layerFrameCount, 1, MAX_LAYER_FRAMES);
+    return this.frames.length;
+  }
+
+  private copyTrack(track: InternalLayerTrack): InternalLayerTrack {
+    return {
+      ...track,
+      keyframes: track.keyframes.map((k) => ({ id: k.id, frame: k.frame, layer: { ...k.layer } })),
+    };
+  }
+
+  /** Copy layer-level presentation from the row onto one of its keyframe layers. */
+  private syncTrackLayer(track: InternalLayerTrack, kf: TrackKeyframe) {
+    const l = kf.layer;
+    l.id = track.id;
+    l.name = track.name;
+    l.visible = track.visible;
+    l.opacity = track.opacity;
+    l.blendMode = track.blendMode;
+    l.locked = track.locked;
+    l.alphaLock = track.alphaLock;
+    l.clipping = track.clipping;
+  }
+
+  private syncWholeTrack(track: InternalLayerTrack) {
+    track.keyframes.sort((a, b) => a.frame - b.frame);
+    for (const kf of track.keyframes) this.syncTrackLayer(track, kf);
+  }
+
+  private makeTrackKeyframe(track: InternalLayerTrack, frame: number, canvas?: HTMLCanvasElement): TrackKeyframe {
+    const layer = this.createBlankLayer(track.name);
+    layer.id = track.id;
+    layer.visible = track.visible;
+    layer.opacity = track.opacity;
+    layer.blendMode = track.blendMode;
+    layer.locked = track.locked;
+    layer.alphaLock = track.alphaLock;
+    layer.clipping = track.clipping;
+    if (canvas) layer.canvas = canvas;
+    return { id: uid('kf'), frame, layer };
+  }
+
+  /** Latest keyframe at or before `column` (held frames reuse it). */
+  private resolveTrackKeyframe(track: InternalLayerTrack, column: number): TrackKeyframe | null {
+    let found: TrackKeyframe | null = null;
+    for (const kf of track.keyframes) {
+      if (kf.frame <= column) found = kf;
+      else break;
+    }
+    return found ?? track.keyframes[0] ?? null;
+  }
+
+  /** Composite of keyframe drawings visible at a frame column, bottom -> top. */
+  private resolveColumnLayers(column: number): InternalLayer[] {
+    const layers: InternalLayer[] = [];
+    for (const track of this.layerTracks) {
+      const kf = this.resolveTrackKeyframe(track, column);
+      if (!kf) continue;
+      this.syncTrackLayer(track, kf);
+      layers.push(kf.layer);
+    }
+    return layers;
+  }
+
+  /**
+   * Frame-like view of a column in the layer-keyframe timeline. The returned
+   * layers are the real keyframe layer objects (held cells point to the
+   * keyframe that owns them), so painting on a held frame edits its keyframe
+   * and inserting a keyframe first gives a frame its own independent drawing.
+   */
+  private getColumnFrame(column: number): InternalFrame {
+    const col = clamp(Math.round(column), 0, Math.max(0, this.layerFrameCount - 1));
+    return { id: `col_${col + 1}`, layers: this.resolveColumnLayers(col), activeLayerId: this.activeTrackId };
+  }
+
+  private getActiveTrack(): InternalLayerTrack | null {
+    return (
+      this.layerTracks.find((t) => t.id === this.activeTrackId) ??
+      this.layerTracks[this.layerTracks.length - 1] ??
+      null
+    );
+  }
+
+  private getFrameForExport(index: number): InternalFrame {
+    if (this.timelineStyle === 'layers' && this.animationInitialized) return this.getColumnFrame(index);
+    return this.frames[index] ?? this.getActiveFrame();
+  }
+
+  private animateSnapshot(): AnimateSnapshot {
+    if (this.timelineStyle === 'layers') {
+      return {
+        kind: 'animate',
+        timelineStyle: 'layers',
+        frames: [],
+        activeFrameId: this.activeFrameId,
+        layerTracks: this.layerTracks.map((t) => this.copyTrack(t)),
+        layerFrameCount: this.layerFrameCount,
+        activeTrackId: this.activeTrackId,
+        activeColumn: this.activeColumn,
+      };
+    }
+    return {
+      kind: 'animate',
+      timelineStyle: 'frames',
+      frames: this.frames.map((f) => this.copyFrameMeta(f)),
+      activeFrameId: this.activeFrameId,
+    };
+  }
+
+  private restoreAnimateSnapshot(snap: AnimateSnapshot) {
+    if (snap.timelineStyle === 'layers') {
+      this.timelineStyle = 'layers';
+      this.layerTracks = (snap.layerTracks ?? []).map((t) => this.copyTrack(t));
+      this.layerFrameCount = clamp(snap.layerFrameCount ?? 1, 1, MAX_LAYER_FRAMES);
+      this.frames = [];
+      this.activeFrameId = '';
+      this.activeColumn = clamp(snap.activeColumn ?? 0, 0, Math.max(0, this.layerFrameCount - 1));
+      this.activeTrackId = this.layerTracks.some((t) => t.id === snap.activeTrackId)
+        ? (snap.activeTrackId as string)
+        : (this.layerTracks[this.layerTracks.length - 1]?.id ?? '');
+      return;
+    }
+    this.timelineStyle = 'frames';
+    this.layerTracks = [];
+    this.layerFrameCount = 1;
+    this.activeTrackId = '';
+    this.activeColumn = 0;
+    this.frames = snap.frames.map((f) => this.copyFrameMeta(f));
+    this.activeFrameId = snap.frames.some((f) => f.id === snap.activeFrameId) ? snap.activeFrameId : (this.frames[0]?.id ?? '');
+  }
+
+  /**
+   * Convert the frame-strip animation into separated layer rows. Layers are
+   * matched across frames by name (duplicate names are disambiguated by order);
+   * every layer drawing becomes the keyframe of its row and column. Missing
+   * layers in a frame become blank keyframes so the composite is preserved.
+   */
+  private enterLayerTimelineFromFrames() {
+    const srcFrames = this.frames.slice(0, MAX_LAYER_FRAMES);
+    if (!srcFrames.length) return;
+    const activeIdx = this.getActiveFrameIndex();
+    const activeLayerId = this.getActiveFrame().activeLayerId;
+
+    type Entry = { track: InternalLayerTrack; present: Map<number, TrackKeyframe> };
+    const byKey = new Map<string, Entry>();
+    const entries: Entry[] = [];
+    const origin = new Map<string, string>();
+
+    srcFrames.forEach((frame, c) => {
+      const occ = new Map<string, number>();
+      for (const layer of frame.layers) {
+        const baseName = (layer.name || 'Layer').trim().slice(0, 44) || 'Layer';
+        const n = occ.get(baseName) ?? 0;
+        occ.set(baseName, n + 1);
+        const key = `${baseName}#${n}`;
+        let entry = byKey.get(key);
+        if (!entry) {
+          const track: InternalLayerTrack = {
+            id: uid('trk'),
+            name: baseName,
+            visible: layer.visible,
+            opacity: layer.opacity,
+            blendMode: layer.blendMode,
+            locked: layer.locked,
+            alphaLock: layer.alphaLock,
+            clipping: layer.clipping,
+            keyframes: [],
+          };
+          entry = { track, present: new Map() };
+          byKey.set(key, entry);
+          entries.push(entry);
+        }
+        const track = entry.track;
+        const kf: TrackKeyframe = {
+          id: uid('kf'),
+          frame: c,
+          layer: { ...layer, id: track.id, name: track.name },
+        };
+        entry.present.set(c, kf);
+        origin.set(`${c}:${layer.id}`, track.id);
+      }
+    });
+
+    const tracks = entries.map((entry) => {
+      const track = entry.track;
+      track.keyframes = [];
+      for (let c = 0; c < srcFrames.length; c++) {
+        const kf = entry.present.get(c);
+        if (kf) track.keyframes.push(kf);
+        else if (c === 0 || entry.present.has(c - 1)) track.keyframes.push(this.makeTrackKeyframe(track, c));
+      }
+      this.syncWholeTrack(track);
+      return track;
+    });
+    if (!tracks.length) return;
+
+    this.timelineStyle = 'layers';
+    this.frames = [];
+    this.activeFrameId = '';
+    this.layerTracks = tracks;
+    this.layerFrameCount = Math.max(1, srcFrames.length);
+    this.activeColumn = clamp(activeIdx, 0, this.layerFrameCount - 1);
+    this.activeTrackId =
+      origin.get(`${activeIdx}:${activeLayerId}`) ?? tracks[tracks.length - 1]?.id ?? tracks[0].id;
+    this.frameThumbCache.clear();
+  }
+
+  /**
+   * Convert the layer-keyframe timeline back into a frame strip. Every column
+   * is materialised as a frame with one independent layer per row (its
+   * resolved keyframe drawing); canvases are shared copy-on-write until edited.
+   */
+  private exitLayersToFrames() {
+    if (!this.layerTracks.length) return;
+    const n = clamp(this.layerFrameCount, 1, MAX_LAYER_FRAMES);
+    const activeTrackIndex = Math.max(
+      0,
+      this.layerTracks.findIndex((t) => t.id === this.activeTrackId),
+    );
+    const frames: InternalFrame[] = [];
+    for (let c = 0; c < n; c++) {
+      const layers: InternalLayer[] = this.layerTracks.map((track) => {
+        const kf = this.resolveTrackKeyframe(track, c);
+        return {
+          id: uid('ly'),
+          name: track.name,
+          visible: track.visible,
+          opacity: track.opacity,
+          blendMode: track.blendMode,
+          locked: track.locked,
+          alphaLock: track.alphaLock,
+          clipping: track.clipping,
+          canvas: kf ? kf.layer.canvas : makeCanvas(this.width, this.height),
+        };
+      });
+      if (!layers.length) {
+        layers.push(this.createBlankLayer('Layer 1'));
+      }
+      const activeIndex = clamp(activeTrackIndex, 0, layers.length - 1);
+      frames.push({ id: uid('fr'), layers, activeLayerId: layers[activeIndex].id });
+    }
+    this.timelineStyle = 'frames';
+    this.layerTracks = [];
+    this.layerFrameCount = 1;
+    this.activeTrackId = '';
+    this.frames = frames;
+    this.activeFrameId = frames[clamp(this.activeColumn, 0, frames.length - 1)].id;
+    this.activeColumn = 0;
+    this.frameThumbCache.clear();
+  }
+
+  /** Switch between the frame-strip timeline and the separated layer timeline (undoable). */
+  setTimelineStyle(style: TimelineStyle) {
+    if (this.mode !== 'animate' || !this.animationInitialized) return;
+    if (style === this.timelineStyle) return;
+    if (this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    if (style === 'layers' && !this.frames.length) return;
+    if (style === 'frames' && !this.layerTracks.length) return;
+    const prev = this.snapshot();
+    if (style === 'layers') this.enterLayerTimelineFromFrames();
+    else this.exitLayersToFrames();
+    this.selection = null;
+    this.ghostKey = '';
+    this.pushHistory(style === 'layers' ? 'Switch to layer tracks' : 'Switch to frame strip', prev, 0);
+  }
+
+  private createBlankLayer(name: string): InternalLayer {
+    return {
+      id: uid('ly'),
+      name,
+      visible: true,
+      opacity: 1,
+      blendMode: 'source-over',
+      locked: false,
+      alphaLock: false,
+      clipping: false,
+      canvas: makeCanvas(this.width, this.height),
+    };
+  }
+
+  private fillLayer(layer: InternalLayer, css: string) {
+    const ctx = layer.canvas.getContext('2d')!;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = css;
+    ctx.fillRect(0, 0, this.width, this.height);
+    ctx.restore();
+  }
+
+  private invalidateScratch() {
+    this.compCanvas = null;
+    this.groupCanvas = null;
+    this.groupCtx = null;
+    this.strokeCanvas = null;
+    this.strokeCtx = null;
+    this.captureCanvas = null;
+    this.ghostKey = '';
+    this.ghostPast = [];
+    this.ghostFuture = [];
+  }
+
+  private ensureComp() {
+    if (!this.compCanvas || this.compCanvas.width !== this.width || this.compCanvas.height !== this.height) {
+      this.compCanvas = makeCanvas(this.width, this.height);
+    }
+    return this.compCanvas;
+  }
+
+  private ensureGroup() {
+    if (!this.groupCanvas || this.groupCanvas.width !== this.width || this.groupCanvas.height !== this.height) {
+      this.groupCanvas = makeCanvas(this.width, this.height);
+      this.groupCtx = this.groupCanvas.getContext('2d')!;
+    }
+    return { canvas: this.groupCanvas, ctx: this.groupCtx! };
+  }
+
+  private ensureStroke() {
+    if (!this.strokeCanvas || this.strokeCanvas.width !== this.width || this.strokeCanvas.height !== this.height) {
+      this.strokeCanvas = makeCanvas(this.width, this.height);
+      this.strokeCtx = this.strokeCanvas.getContext('2d')!;
+    }
+    return { canvas: this.strokeCanvas, ctx: this.strokeCtx! };
+  }
+
+  getActiveFrame(): InternalFrame {
+    if (this.mode === 'illustrate') return this.illustrationFrame ?? this.frames[0];
+    if (this.inLayerTimeline()) return this.getColumnFrame(this.activeColumn);
+    return this.frames.find((f) => f.id === this.activeFrameId) ?? this.frames[0] ?? this.illustrationFrame!;
+  }
+
+  getActiveFrameIndex(): number {
+    if (this.mode === 'illustrate' || !this.animationInitialized) return 0;
+    if (this.inLayerTimeline()) return clamp(this.activeColumn, 0, Math.max(0, this.layerFrameCount - 1));
+    const i = this.frames.findIndex((f) => f.id === this.activeFrameId);
+    return i < 0 ? 0 : i;
+  }
+
+  getActiveLayer(frame = this.getActiveFrame()): InternalLayer | null {
+    return frame.layers.find((l) => l.id === frame.activeLayerId) ?? frame.layers[frame.layers.length - 1] ?? null;
+  }
+
+  private curHist(): HistoryState {
+    return this.hist[this.mode];
+  }
+
+  private snapshot(): DocSnapshot {
+    if (this.mode === 'illustrate') {
+      return { kind: 'illustrate', frame: this.copyFrameMeta(this.illustrationFrame!) };
+    }
+    return this.animateSnapshot();
+  }
+
+  private restore(snap: DocSnapshot) {
+    if (snap.kind === 'illustrate') {
+      this.illustrationFrame = this.copyFrameMeta(snap.frame);
+      return;
+    }
+    this.restoreAnimateSnapshot(snap);
+  }
+
+  private layerBytes() {
+    return this.width * this.height * 4;
+  }
+
+  private pushHistory(label: string, prev: DocSnapshot, bytes = 0) {
+    const h = this.curHist();
+    const token = uid('cap');
+    const seq = ++this.captureSeq;
+    // A new action clears the redo branch; captures belonging to that branch are
+    // discarded permanently so undo/redo always matches the visible timeline.
+    for (const r of h.redo) this.timelapse.dropToken(r.token);
+    h.redo = [];
+    h.redoBytes = 0;
+    h.undo.push({ label, state: prev, bytes, token, seq });
+    h.undoBytes += bytes;
+    while (
+      h.undo.length > MAX_UNDO ||
+      (!this.pendingInteraction && h.undoBytes > MAX_HISTORY_BYTES && h.undo.length > 1)
+    ) {
+      const dropped = h.undo.shift();
+      if (dropped) h.undoBytes -= dropped.bytes;
+    }
+    if (h.undoBytes < 0) h.undoBytes = 0;
+    this.docVersion++;
+    this.ghostKey = '';
+    this.emitDoc();
+    this.enqueueTimelapse(label, token, seq);
+    this.requestRender();
+  }
+
+  private closePendingBeforeAction() {
+    if (this.pendingInteraction) this.endInteraction();
+  }
+
+  beginInteraction(label: string) {
+    if (this.pendingInteraction) return;
+    this.pendingInteraction = { label, prev: this.snapshot(), dirty: false };
+  }
+
+  endInteraction() {
+    const p = this.pendingInteraction;
+    if (!p) return;
+    this.pendingInteraction = null;
+    if (p.dirty) this.pushHistory(p.label, p.prev, 0);
+  }
+
+  canUndo() {
+    return this.curHist().undo.length > 0;
+  }
+
+  canRedo() {
+    return this.curHist().redo.length > 0;
+  }
+
+  undo() {
+    if (this.gesture) return;
+    this.closePendingBeforeAction();
+    const h = this.curHist();
+    const entry = h.undo.pop();
+    if (!entry) return;
+    this.stopPlaybackInternal();
+    h.undoBytes -= entry.bytes;
+    const cur = this.snapshot();
+    this.restore(entry.state);
+    h.redo.push({ label: entry.label, state: cur, bytes: entry.bytes, token: entry.token, seq: entry.seq });
+    h.redoBytes += entry.bytes;
+    while (h.redo.length > MAX_REDO || h.redoBytes > MAX_HISTORY_BYTES) {
+      const dropped = h.redo.shift();
+      if (dropped) {
+        h.redoBytes -= dropped.bytes;
+        this.timelapse.dropToken(dropped.token);
+      }
+    }
+    if (h.undoBytes < 0) h.undoBytes = 0;
+    if (h.redoBytes < 0) h.redoBytes = 0;
+    this.selection = null;
+    this.docVersion++;
+    this.ghostKey = '';
+    // The timelapse journal follows history: undoing removes this action's capture.
+    this.timelapse.undoToken(entry.token);
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  redo() {
+    if (this.gesture) return;
+    this.closePendingBeforeAction();
+    const h = this.curHist();
+    const entry = h.redo.pop();
+    if (!entry) return;
+    this.stopPlaybackInternal();
+    h.redoBytes -= entry.bytes;
+    const cur = this.snapshot();
+    this.restore(entry.state);
+    h.undo.push({ label: entry.label, state: cur, bytes: entry.bytes, token: entry.token, seq: entry.seq });
+    h.undoBytes += entry.bytes;
+    while (h.undo.length > MAX_UNDO || h.undoBytes > MAX_HISTORY_BYTES) {
+      const dropped = h.undo.shift();
+      if (dropped) h.undoBytes -= dropped.bytes;
+    }
+    if (h.undoBytes < 0) h.undoBytes = 0;
+    if (h.redoBytes < 0) h.redoBytes = 0;
+    this.selection = null;
+    this.docVersion++;
+    this.ghostKey = '';
+    // Redo restores the capture at its original point in the timeline.
+    this.timelapse.redoToken(entry.token);
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  private getFrameThumbSig(frame: InternalFrame): string {
+    return frame.layers
+      .map((l) => `${this.canvasId(l.canvas)}:${l.visible ? 1 : 0}:${l.opacity.toFixed(3)}:${l.blendMode}:${l.clipping ? 1 : 0}`)
+      .join('|');
+  }
+
+  private canvasId(c: HTMLCanvasElement): number {
+    let id = this.canvasIds.get(c);
+    if (id === undefined) {
+      id = this.nextCanvasId++;
+      this.canvasIds.set(c, id);
+    }
+    return id;
+  }
+
+  private layerThumb(layer: InternalLayer): string {
+    const cached = this.layerThumbCache.get(layer.canvas);
+    if (cached) return cached;
+    const c = makeCanvas(96, 96);
+    const ctx = c.getContext('2d')!;
+    const scale = Math.min(88 / this.width, 88 / this.height);
+    const w = this.width * scale;
+    const h = this.height * scale;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(layer.canvas, (96 - w) / 2, (96 - h) / 2, w, h);
+    const url = c.toDataURL('image/png');
+    this.layerThumbCache.set(layer.canvas, url);
+    return url;
+  }
+
+  private frameThumb(frame: InternalFrame): string {
+    const sig = this.getFrameThumbSig(frame);
+    const cached = this.frameThumbCache.get(frame.id);
+    if (cached && cached.sig === sig) return cached.url;
+    const c = makeCanvas(160, 100);
+    const ctx = c.getContext('2d')!;
+    const scale = Math.min(160 / this.width, 100 / this.height);
+    const w = this.width * scale;
+    const h = this.height * scale;
+    const tmp = makeCanvas(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+    const tctx = tmp.getContext('2d')!;
+    this.renderFrameTo(frame, tctx, { fit: tmp.width, fitHeight: tmp.height });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(tmp, (160 - tmp.width) / 2, (100 - tmp.height) / 2);
+    const url = c.toDataURL('image/png');
+    this.frameThumbCache.set(frame.id, { sig, url });
+    if (this.frameThumbCache.size > 120) {
+      const oldest = this.frameThumbCache.keys().next().value;
+      if (oldest) this.frameThumbCache.delete(oldest);
+    }
+    return url;
+  }
+
+  getDocInfo(): DocInfo {
+    const frame = this.getActiveFrame();
+    const h = this.curHist();
+    const animLayerTimeline = this.animationInitialized && this.timelineStyle === 'layers';
+    const inAnimLayers = this.inLayerTimeline();
+    const layerColumns = clamp(this.layerFrameCount, 1, MAX_LAYER_FRAMES);
+    const playColumn = clamp(this.activeColumn, 0, Math.max(0, layerColumns - 1));
+
+    let framesInfo: FrameInfo[];
+    if (animLayerTimeline) {
+      // Frame-strip thumbnails are not used in layer mode; keep lightweight
+      // column entries so counters and playback pills still know the length.
+      framesInfo = Array.from({ length: layerColumns }, (_, i) => ({
+        id: `col_${i + 1}`,
+        thumbnail: '',
+        layerCount: this.layerTracks.length,
+      }));
+    } else {
+      const timeline = this.animationInitialized ? this.frames : [frame];
+      framesInfo = timeline.map((f) => ({
+        id: f.id,
+        thumbnail: this.frameThumb(f),
+        layerCount: f.layers.length,
+      }));
+    }
+
+    const layersInfo: LayerInfo[] = frame.layers
+      .slice()
+      .reverse()
+      .map((l) => ({
+        id: l.id,
+        name: l.name,
+        visible: l.visible,
+        opacity: l.opacity,
+        blendMode: l.blendMode,
+        locked: l.locked,
+        alphaLock: l.alphaLock,
+        clipping: l.clipping,
+        thumbnail: this.layerThumb(l),
+      }));
+
+    // Layer rows, top-most first for the timeline UI (Flash-style row order).
+    const layerTracks: LayerTrackInfo[] = inAnimLayers
+      ? this.layerTracks
+          .slice()
+          .reverse()
+          .map((t) => {
+            const kf = this.resolveTrackKeyframe(t, playColumn) ?? t.keyframes[0];
+            return {
+              id: t.id,
+              name: t.name,
+              visible: t.visible,
+              opacity: t.opacity,
+              blendMode: t.blendMode,
+              locked: t.locked,
+              alphaLock: t.alphaLock,
+              clipping: t.clipping,
+              thumbnail: kf ? this.layerThumb(kf.layer) : '',
+              keyframes: t.keyframes.map((k) => ({ id: k.id, frame: k.frame })),
+            };
+          })
+      : [];
+
+    const activeTrack = inAnimLayers ? this.getActiveTrack() : null;
+    return {
+      id: inAnimLayers ? `col_${playColumn + 1}` : frame.id,
+      name: this.title,
+      width: this.width,
+      height: this.height,
+      frames: framesInfo,
+      activeFrameIndex: inAnimLayers ? playColumn : this.animationInitialized ? this.getActiveFrameIndex() : 0,
+      timelineStyle: this.timelineStyle,
+      layerFrameCount: animLayerTimeline ? layerColumns : this.frames.length || 1,
+      activeColumn: inAnimLayers ? playColumn : 0,
+      activeTrackId: inAnimLayers ? (activeTrack?.id ?? null) : null,
+      layerTracks,
+      activeLayerId: inAnimLayers ? (activeTrack?.id ?? null) : frame.activeLayerId,
+      layers: layersInfo,
+      fps: this.fps,
+      playMode: this.playMode,
+      onion: { ...this.onion },
+      animationInitialized: this.animationInitialized,
+      workspace: this.mode,
+      canUndo: h.undo.length > 0,
+      canRedo: h.redo.length > 0,
+      undoLabel: h.undo.length ? h.undo[h.undo.length - 1].label : null,
+      redoLabel: h.redo.length ? h.redo[h.redo.length - 1].label : null,
+      selectionActive: !!this.selection,
+      symmetry: this.symmetry,
+      undoCount: h.undo.length,
+      historyMb: (h.undoBytes + h.redoBytes) / (1024 * 1024),
+    };
+  }
+
+  private emitDoc() {
+    if (!this.illustrationFrame) return;
+    this.callbacks.onDoc?.(this.getDocInfo());
+  }
+
+  /* ================================================================ */
+  /*  Rendering                                                       */
+  /* ================================================================ */
+
+  requestRender() {
+    if (!this.attached) return;
+    if (this.renderQueued) return;
+    this.renderQueued = true;
+    this.rafHandle = requestAnimationFrame(() => {
+      this.renderQueued = false;
+      this.renderNow();
+    });
+  }
+
+  private renderNow() {
+    const canvas = this.viewCanvas;
+    const ctx = this.viewCtx;
+    const container = this.container;
+    if (!canvas || !ctx || !container) return;
+    const cw = Math.max(1, container.clientWidth);
+    const ch = Math.max(1, container.clientHeight);
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const bw = Math.round(cw * dpr);
+    const bh = Math.round(ch * dpr);
+    if (canvas.width !== bw || canvas.height !== bh) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    // Flush an in-progress brush stroke preview before compositing.
+    const g = this.gesture;
+    if (g && g.kind === 'stroke' && g.dirty) this.flushStrokePreview(g);
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, bw, bh);
+    ctx.imageSmoothingEnabled = true;
+
+    const s = this.view.scale * dpr;
+    const cos = Math.cos(this.view.rot);
+    const sin = Math.sin(this.view.rot);
+    const tx = this.view.tx * dpr;
+    const ty = this.view.ty * dpr;
+    const applyDoc = () => ctx.setTransform(cos * s, sin * s, -sin * s, cos * s, tx, ty);
+    const docToPx = (x: number, y: number) => ({
+      x: (cos * x - sin * y) * s + tx,
+      y: (sin * x + cos * y) * s + ty,
+    });
+
+    applyDoc();
+
+    // checkerboard inside the document bounds shows transparency
+    if (this.checkerPattern) {
+      ctx.save();
+      ctx.fillStyle = this.checkerPattern;
+      ctx.fillRect(0, 0, this.width, this.height);
+      ctx.restore();
+    }
+
+    const displayFrame = this.getDisplayFrame();
+    const comp = this.ensureComp();
+    this.renderFrameTo(displayFrame, comp.getContext('2d')!);
+
+    const showOnion =
+      this.mode === 'animate' && this.onion.enabled && !this.playback.playing && this.getAnimationFrameCount() > 1;
+    if (showOnion) {
+      this.ensureGhostCache();
+      // Onion skins are drawn behind the active frame so transparent cels reveal
+      // tinted past/future ghosts like tracing paper, while opaque art stays clean.
+      for (const gh of [...this.ghostPast, ...this.ghostFuture]) {
+        ctx.save();
+        ctx.globalAlpha = gh.alpha;
+        ctx.drawImage(gh.canvas, 0, 0);
+        ctx.restore();
+      }
+    }
+
+    ctx.save();
+    ctx.imageSmoothingEnabled = this.view.scale < 2.5;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(comp, 0, 0);
+    ctx.restore();
+
+    // document edge
+    ctx.save();
+    ctx.strokeStyle = 'rgba(15,23,42,0.24)';
+    ctx.lineWidth = 1 / s;
+    ctx.strokeRect(0, 0, this.width, this.height);
+    ctx.restore();
+
+    // symmetry ruler guide
+    if (this.symmetry) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(47, 128, 237, 0.75)';
+      ctx.lineWidth = 1.25 / s;
+      ctx.setLineDash([7 / (this.view.scale * dpr), 7 / (this.view.scale * dpr)]);
+      ctx.beginPath();
+      ctx.moveTo(this.width / 2, -16 / s);
+      ctx.lineTo(this.width / 2, this.height + 16 / s);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // marching ants selection
+    if (this.selection) {
+      const sel = this.selection;
+      const offset = -((performance.now() - this.antsStart) / 45) % 8;
+      ctx.save();
+      ctx.lineWidth = 1.5 / s;
+      ctx.setLineDash([4 / s, 4 / s]);
+      ctx.strokeStyle = 'rgba(0,0,0,0.9)';
+      ctx.lineDashOffset = offset / s;
+      ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineDashOffset = (offset + 4) / s;
+      ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+      ctx.restore();
+    }
+    void docToPx;
+
+    // keep ants marching while a selection exists
+    if (this.selection && !this.antsHandle) {
+      if (!this.antsStart) this.antsStart = performance.now();
+      this.antsHandle = window.setTimeout(() => {
+        this.antsHandle = 0;
+        if (this.selection) this.requestRender();
+      }, 70);
+    }
+  }
+
+  /**
+   * Render a frame using the normal layer pipeline (blend modes, opacity, clipping).
+   * If `fit` is provided the frame is rendered scaled to fitÃ—fitHeight.
+   */
+  private renderFrameTo(
+    frame: InternalFrame,
+    ctx: CanvasRenderingContext2D,
+    opts?: { background?: string; fit?: number; fitHeight?: number },
+  ) {
+    const fitW = opts?.fit ?? this.width;
+    const fitH = opts?.fitHeight ?? this.height;
+    const group = this.ensureGroup();
+    const gctx = group.ctx;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    ctx.clearRect(0, 0, fitW, fitH);
+    if (opts?.background) {
+      ctx.fillStyle = opts.background;
+      ctx.fillRect(0, 0, fitW, fitH);
+    }
+    ctx.scale(fitW / this.width, fitH / this.height);
+
+    let base: HTMLCanvasElement | null = null;
+    let groupActive = false;
+    const flushGroup = () => {
+      if (groupActive) {
+        if (base) {
+          gctx.save();
+          gctx.setTransform(1, 0, 0, 1, 0, 0);
+          gctx.globalAlpha = 1;
+          gctx.globalCompositeOperation = 'destination-in';
+          gctx.drawImage(base, 0, 0);
+          gctx.restore();
+          ctx.save();
+          ctx.globalAlpha = 1;
+          ctx.globalCompositeOperation = 'source-over';
+          ctx.drawImage(group.canvas, 0, 0);
+          ctx.restore();
+        }
+        gctx.save();
+        gctx.setTransform(1, 0, 0, 1, 0, 0);
+        gctx.globalCompositeOperation = 'source-over';
+        gctx.globalAlpha = 1;
+        gctx.clearRect(0, 0, this.width, this.height);
+        gctx.restore();
+        groupActive = false;
+      }
+    };
+
+    for (const layer of frame.layers) {
+      if (!layer.clipping) {
+        flushGroup();
+        base = layer.visible ? layer.canvas : null;
+        if (layer.visible) {
+          ctx.save();
+          ctx.globalAlpha = clamp(layer.opacity, 0, 1);
+          ctx.globalCompositeOperation = layer.blendMode;
+          ctx.drawImage(layer.canvas, 0, 0);
+          ctx.restore();
+        }
+      } else {
+        if (!base || !layer.visible) continue;
+        if (!groupActive) {
+          gctx.save();
+          gctx.setTransform(1, 0, 0, 1, 0, 0);
+          gctx.globalCompositeOperation = 'source-over';
+          gctx.globalAlpha = 1;
+          gctx.clearRect(0, 0, this.width, this.height);
+          gctx.restore();
+          groupActive = true;
+        }
+        gctx.save();
+        gctx.globalAlpha = clamp(layer.opacity, 0, 1);
+        gctx.globalCompositeOperation = 'source-over';
+        gctx.drawImage(layer.canvas, 0, 0);
+        gctx.restore();
+      }
+    }
+    flushGroup();
+    ctx.restore();
+  }
+
+  private getDisplayFrame(): InternalFrame {
+    if (this.playback.playing && this.playback.frameIndex != null) {
+      const f = this.inLayerTimeline() ? this.getColumnFrame(this.playback.frameIndex) : this.frames[this.playback.frameIndex];
+      if (f) return f;
+    }
+    return this.getActiveFrame();
+  }
+
+  private ensureGhostCache() {
+    const idx = this.getActiveFrameIndex();
+    const o = this.onion;
+    const columnCount = this.getAnimationFrameCount();
+    const key = `${this.docVersion}:${this.timelineStyle}:${this.activeFrameId}:${this.activeColumn}:${this.activeTrackId}:${idx}:${o.count}:${o.opacity}:${o.showPast}:${o.showFuture}:${o.pastColor}:${o.futureColor}:${columnCount}`;
+    if (key === this.ghostKey) return;
+    this.ghostKey = key;
+    const mk = (frameIndex: number, dist: number, color: string): { canvas: HTMLCanvasElement; alpha: number } | null => {
+      const f = this.inLayerTimeline() ? this.getColumnFrame(frameIndex) : this.frames[frameIndex];
+      if (!f) return null;
+      const c = makeCanvas(this.width, this.height);
+      const ctx = c.getContext('2d')!;
+      this.renderFrameTo(f, ctx);
+      // tint the silhouette
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = 'source-in';
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, this.width, this.height);
+      ctx.restore();
+      const alpha = clamp(o.opacity * (1 - (dist - 1) * 0.26), 0.04, 1);
+      return { canvas: c, alpha };
+    };
+    const past: { canvas: HTMLCanvasElement; alpha: number }[] = [];
+    const future: { canvas: HTMLCanvasElement; alpha: number }[] = [];
+    const count = clamp(Math.round(o.count), 1, 3);
+    if (o.showPast) {
+      for (let d = 1; d <= count; d++) {
+        const gi = idx - d;
+        if (gi < 0) break;
+        const g = mk(gi, d, o.pastColor);
+        if (g) past.unshift(g);
+      }
+    }
+    if (o.showFuture) {
+      for (let d = 1; d <= count; d++) {
+        const gi = idx + d;
+        if (gi >= columnCount) break;
+        const g = mk(gi, d, o.futureColor);
+        if (g) future.unshift(g);
+      }
+    }
+    this.ghostPast = past;
+    this.ghostFuture = future;
+  }
+
+  /* ================================================================ */
+  /*  View                                                            */
+  /* ================================================================ */
+
+  getViewInfo(): ViewInfo {
+    return { zoom: this.view.scale, panX: this.view.tx, panY: this.view.ty, rotation: this.view.rot };
+  }
+
+  private emitView() {
+    this.callbacks.onView?.(this.getViewInfo());
+  }
+
+  fitView(padding = 56) {
+    const container = this.container;
+    if (!container) return;
+    const cw = Math.max(1, container.clientWidth);
+    const ch = Math.max(1, container.clientHeight);
+    const pad = Math.min(padding, Math.min(cw, ch) * 0.12);
+    const scale = clamp(Math.min((cw - pad * 2) / this.width, (ch - pad * 2) / this.height), 0.02, 2.5);
+    this.view.scale = scale;
+    this.view.rot = 0;
+    this.view.tx = (cw - this.width * scale) / 2;
+    this.view.ty = (ch - this.height * scale) / 2;
+    this.viewInitialized = true;
+    this.emitView();
+    this.requestRender();
+  }
+
+  /** "Reset view": fit canvas, upright orientation, 100% not forced. */
+  resetView() {
+    this.fitView();
+  }
+
+  zoomBy(factor: number) {
+    const container = this.container;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    this.zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
+  }
+
+  resetZoom() {
+    const container = this.container;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    this.zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 1 / this.view.scale);
+  }
+
+  private docToClient(dx: number, dy: number): { x: number; y: number } {
+    const c = Math.cos(this.view.rot);
+    const s = Math.sin(this.view.rot);
+    return {
+      x: this.view.tx + (dx * c - dy * s) * this.view.scale,
+      y: this.view.ty + (dx * s + dy * c) * this.view.scale,
+    };
+  }
+
+  private zoomAt(clientX: number, clientY: number, factor: number) {
+    const canvas = this.viewCanvas;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const old = this.view.scale;
+    const next = clamp(old * factor, 0.04, 24);
+    if (next === old) return;
+    // Keep the document point under the pointer fixed.
+    const before = this.clientToDoc(clientX, clientY);
+    this.view.scale = next;
+    const c = Math.cos(this.view.rot);
+    const s = Math.sin(this.view.rot);
+    this.view.tx = px - (before.x * c - before.y * s) * next;
+    this.view.ty = py - (before.x * s + before.y * c) * next;
+    this.emitView();
+    this.requestRender();
+  }
+
+  private rotateAt(clientX: number, clientY: number, delta: number) {
+    const canvas = this.viewCanvas;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const before = this.clientToDoc(clientX, clientY);
+    this.view.rot += delta;
+    const c = Math.cos(this.view.rot);
+    const s = Math.sin(this.view.rot);
+    this.view.tx = px - (before.x * c - before.y * s) * this.view.scale;
+    this.view.ty = py - (before.x * s + before.y * c) * this.view.scale;
+    this.emitView();
+    this.requestRender();
+  }
+
+  private panBy(dx: number, dy: number) {
+    this.view.tx += dx;
+    this.view.ty += dy;
+    this.emitView();
+    this.requestRender();
+  }
+
+  private clientToDoc(clientX: number, clientY: number): Point {
+    const canvas = this.viewCanvas;
+    if (!canvas) return { x: 0, y: 0 };
+    const rect = canvas.getBoundingClientRect();
+    const qx = (clientX - rect.left - this.view.tx) / this.view.scale;
+    const qy = (clientY - rect.top - this.view.ty) / this.view.scale;
+    const c = Math.cos(-this.view.rot);
+    const s = Math.sin(-this.view.rot);
+    return { x: qx * c - qy * s, y: qx * s + qy * c };
+  }
+
+  /* ================================================================ */
+  /*  Settings pushed from UI                                         */
+  /* ================================================================ */
+
+  setMode(mode: StudioMode) {
+    if (this.mode === mode) return;
+    if (this.gesture) this.finishGesture();
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    this.pendingInteraction = null;
+    this.mode = mode;
+    // First visit to Animate: give the timeline its own layer stacks, starting
+    // from a copy of the illustration. From then on both workspaces are separate.
+    if (mode === 'animate' && !this.animationInitialized) {
+      this.initializeAnimationWorkspace(false);
+    }
+    this.selection = null;
+    this.docVersion++;
+    this.ghostKey = '';
+    this.updateCursor();
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  setActiveTool(tool: ToolId) {
+    if (this.playback.playing) {
+      this.stopPlaybackInternal();
+      this.emitDoc();
+    }
+    if (this.gesture) this.finishGesture();
+    this.activeTool = tool;
+    this.updateCursor();
+    this.requestRender();
+  }
+
+  setBrush(b: BrushSettings) {
+    this.brush = { ...b };
+    this.requestRender();
+  }
+
+  setEraser(e: EraserSettings) {
+    this.eraser = { ...e };
+    this.requestRender();
+  }
+
+  setSmudge(s: SmudgeSettings) {
+    this.smudge = { ...s };
+    this.requestRender();
+  }
+
+  setBucket(b: BucketSettings) {
+    this.bucket = { ...b };
+  }
+
+  setGradient(g: GradientSettings) {
+    this.gradient = { ...g };
+  }
+
+  setShape(s: ShapeSettings) {
+    this.shape = { ...s };
+  }
+
+  setEyedropper(e: EyedropperSettings) {
+    this.eyedropper = { ...e };
+  }
+
+  setColors(primary: ColorValue, secondary: ColorValue) {
+    this.primary = { ...primary };
+    this.secondary = { ...secondary };
+    this.requestRender();
+  }
+
+  setSymmetry(on: boolean) {
+    if (this.symmetry === on) return;
+    this.symmetry = on;
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  setSpaceDown(down: boolean) {
+    if (this.spaceDown === down) return;
+    this.spaceDown = down;
+    this.updateCursor();
+  }
+
+  /** Gesture keys: holding Z and dragging zooms; holding R and dragging rotates. */
+  setHeldKey(key: 'zoom' | 'rotate' | null, down: boolean) {
+    if (down) this.heldKey = key;
+    else if (this.heldKey === key) this.heldKey = null;
+    this.updateCursor();
+  }
+
+  private updateCursor() {
+    const canvas = this.viewCanvas;
+    if (!canvas) return;
+    if (this.gesture && ['pan', 'rotate', 'zoom-drag', 'resize-brush'].includes(this.gesture.kind)) {
+      canvas.style.cursor = this.gesture.kind === 'zoom-drag' ? 'zoom-in' : 'grabbing';
+      return;
+    }
+    if (this.heldKey === 'zoom') {
+      canvas.style.cursor = 'zoom-in';
+      return;
+    }
+    if (this.heldKey === 'rotate') {
+      canvas.style.cursor = 'grab';
+      return;
+    }
+    if (this.playback.playing) {
+      canvas.style.cursor = 'default';
+      return;
+    }
+    if (this.spaceDown || this.activeTool === 'hand') {
+      canvas.style.cursor = 'grab';
+      return;
+    }
+    switch (this.activeTool) {
+      case 'brush':
+      case 'eraser':
+      case 'smudge':
+        canvas.style.cursor = 'none';
+        break;
+      case 'text':
+        canvas.style.cursor = 'text';
+        break;
+      case 'zoom':
+        canvas.style.cursor = 'zoom-in';
+        break;
+      case 'select':
+      case 'eyedropper':
+      case 'bucket':
+      case 'gradient':
+      case 'shape':
+      default:
+        canvas.style.cursor = 'crosshair';
+    }
+  }
+
+  /** Brush tip diameter in document pixels (for the on-canvas cursor ring). */
+  getCursorDiameter(): number {
+    if (this.activeTool === 'eraser') return this.eraser.size;
+    if (this.activeTool === 'smudge') return this.smudge.size;
+    if (this.activeTool === 'brush') return this.brush.size;
+    return 0;
+  }
+
+  /* ================================================================ */
+  /*  Document-level metadata                                         */
+  /* ================================================================ */
+
+  setTitle(name: string) {
+    this.title = name.trim() || 'Untitled';
+    this.emitDoc();
+  }
+
+  setFps(fps: number) {
+    const v = clamp(Math.round(fps), 1, 30);
+    if (v === this.fps) return;
+    this.stopPlaybackInternal();
+    this.fps = v;
+    this.emitDoc();
+  }
+
+  setPlayMode(mode: PlayMode) {
+    if (this.playMode === mode) return;
+    this.stopPlaybackInternal();
+    this.playMode = mode;
+    this.emitDoc();
+  }
+
+  setOnion(patch: Partial<OnionSettings>) {
+    this.onion = { ...this.onion, ...patch };
+    this.onion.count = clamp(Math.round(this.onion.count), 1, 3);
+    this.onion.opacity = clamp(this.onion.opacity, 0.05, 0.9);
+    this.ghostKey = '';
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  /* ================================================================ */
+  /*  Layers                                                          */
+  /* ================================================================ */
+
+  setActiveLayer(id: string) {
+    if (this.inLayerTimeline()) {
+      if (!this.layerTracks.some((t) => t.id === id)) return;
+      this.activeTrackId = id;
+      this.ghostKey = '';
+      this.emitDoc();
+      this.requestRender();
+      return;
+    }
+    const frame = this.getActiveFrame();
+    if (!frame.layers.some((l) => l.id === id)) return;
+    frame.activeLayerId = id;
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  addLayer() {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      if (this.layerTracks.length >= MAX_LAYER_TRACKS) {
+        this.callbacks.onToast?.(`A layer timeline can hold up to ${MAX_LAYER_TRACKS} layers.`, 'info');
+        return;
+      }
+      const prev = this.snapshot();
+      const activeIdx = this.layerTracks.findIndex((t) => t.id === this.activeTrackId);
+      const track: InternalLayerTrack = {
+        id: uid('trk'),
+        name: `Layer ${++this.layerCounter}`,
+        visible: true,
+        opacity: 1,
+        blendMode: 'source-over',
+        locked: false,
+        alphaLock: false,
+        clipping: false,
+        keyframes: [],
+      };
+      // A new layer row starts with a blank keyframe at frame 1; insert a
+      // keyframe further along to start drawing on a later frame independently.
+      track.keyframes.push(this.makeTrackKeyframe(track, 0));
+      this.layerTracks.splice(activeIdx + 1, 0, track);
+      this.activeTrackId = track.id;
+      this.ghostKey = '';
+      this.pushHistory('Add layer', prev, this.layerBytes());
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const prev = this.snapshot();
+    const activeIdx = frame.layers.findIndex((l) => l.id === frame.activeLayerId);
+    const layer = this.createBlankLayer(`Layer ${++this.layerCounter}`);
+    frame.layers.splice(activeIdx + 1, 0, layer);
+    frame.activeLayerId = layer.id;
+    this.pushHistory('Add layer', prev, this.layerBytes());
+  }
+
+  duplicateLayer(id?: string) {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      if (this.layerTracks.length >= MAX_LAYER_TRACKS) {
+        this.callbacks.onToast?.(`A layer timeline can hold up to ${MAX_LAYER_TRACKS} layers.`, 'info');
+        return;
+      }
+      const targetId = id ?? this.activeTrackId;
+      const idx = this.layerTracks.findIndex((t) => t.id === targetId);
+      if (idx < 0) return;
+      const prev = this.snapshot();
+      const src = this.layerTracks[idx];
+      const copy: InternalLayerTrack = {
+        ...src,
+        id: uid('trk'),
+        name: `${src.name} copy`.slice(0, 48),
+        locked: false,
+        keyframes: [],
+      };
+      // Keyframe canvases are shared copy-on-write: painting clones a canvas
+      // before changing it, so the duplicate stays independent once edited.
+      copy.keyframes = src.keyframes.map((k) => ({
+        id: uid('kf'),
+        frame: k.frame,
+        layer: { ...k.layer, id: copy.id, name: copy.name, locked: false, canvas: k.layer.canvas },
+      }));
+      this.layerTracks.splice(idx + 1, 0, copy);
+      this.activeTrackId = copy.id;
+      this.ghostKey = '';
+      this.pushHistory('Duplicate layer', prev, 0);
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const targetId = id ?? frame.activeLayerId;
+    const idx = frame.layers.findIndex((l) => l.id === targetId);
+    if (idx < 0) return;
+    const prev = this.snapshot();
+    const src = frame.layers[idx];
+    const copy: InternalLayer = {
+      ...src,
+      id: uid('ly'),
+      name: `${src.name} copy`,
+      locked: false,
+      canvas: src.canvas, // shared until the copy is edited (copy-on-write)
+    };
+    frame.layers.splice(idx + 1, 0, copy);
+    frame.activeLayerId = copy.id;
+    this.pushHistory('Duplicate layer', prev, 0);
+  }
+
+  deleteLayer(id?: string) {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      const targetId = id ?? this.activeTrackId;
+      const idx = this.layerTracks.findIndex((t) => t.id === targetId);
+      if (idx < 0) return;
+      if (this.layerTracks.length <= 1) {
+        this.callbacks.onToast?.('An animation needs at least one layer.', 'info');
+        return;
+      }
+      if (this.layerTracks[idx].locked) {
+        this.callbacks.onToast?.('This layer is locked. Unlock it first.', 'info');
+        return;
+      }
+      const prev = this.snapshot();
+      this.layerTracks.splice(idx, 1);
+      const next = this.layerTracks[Math.min(idx, this.layerTracks.length - 1)];
+      this.activeTrackId = next.id;
+      this.ghostKey = '';
+      this.pushHistory('Delete layer', prev, 0);
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const targetId = id ?? frame.activeLayerId;
+    const idx = frame.layers.findIndex((l) => l.id === targetId);
+    if (idx < 0) return;
+    if (frame.layers.length <= 1) {
+      this.callbacks.onToast?.('An artwork needs at least one layer.', 'info');
+      return;
+    }
+    if (frame.layers[idx].locked) {
+      this.callbacks.onToast?.('This layer is locked. Unlock it first.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    frame.layers.splice(idx, 1);
+    const next = frame.layers[Math.min(idx, frame.layers.length - 1)];
+    frame.activeLayerId = next.id;
+    this.pushHistory('Delete layer', prev, 0);
+  }
+
+  mergeDown(id?: string) {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      const targetId = id ?? this.activeTrackId;
+      const idx = this.layerTracks.findIndex((t) => t.id === targetId);
+      if (idx <= 0) {
+        this.callbacks.onToast?.('There is no layer below to merge into.', 'info');
+        return;
+      }
+      const lower = this.layerTracks[idx - 1];
+      const upper = this.layerTracks[idx];
+      if (lower.locked) {
+        this.callbacks.onToast?.('The layer below is locked.', 'info');
+        return;
+      }
+      const prev = this.snapshot();
+      const union = Array.from(new Set([...lower.keyframes.map((k) => k.frame), ...upper.keyframes.map((k) => k.frame)])).sort(
+        (a, b) => a - b,
+      );
+      const mergedTrack: InternalLayerTrack = { ...lower, keyframes: [] };
+      for (const c of union) {
+        const lk = this.resolveTrackKeyframe(lower, c);
+        const uk = this.resolveTrackKeyframe(upper, c);
+        const canvas = makeCanvas(this.width, this.height);
+        const ctx = canvas.getContext('2d')!;
+        const fake: InternalFrame = {
+          id: 'merge',
+          layers: [
+            ...(lk ? [{ ...lk.layer }] : []).map((l) => ({
+              ...l,
+              id: lower.id,
+              name: lower.name,
+              visible: lower.visible,
+              opacity: lower.opacity,
+              blendMode: lower.blendMode,
+              locked: lower.locked,
+              alphaLock: lower.alphaLock,
+              clipping: lower.clipping,
+            })),
+            ...(uk ? [{ ...uk.layer }] : []).map((l) => ({
+              ...l,
+              id: upper.id,
+              name: upper.name,
+              visible: upper.visible,
+              opacity: upper.opacity,
+              blendMode: upper.blendMode,
+              locked: upper.locked,
+              alphaLock: upper.alphaLock,
+              clipping: upper.clipping,
+            })),
+          ],
+          activeLayerId: lower.id,
+        };
+        this.renderFrameTo(fake, ctx);
+        mergedTrack.keyframes.push(this.makeTrackKeyframe(mergedTrack, c, canvas));
+      }
+      this.layerTracks.splice(idx - 1, 2, mergedTrack);
+      this.activeTrackId = mergedTrack.id;
+      this.ghostKey = '';
+      this.pushHistory('Merge down', prev, this.layerBytes());
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const targetId = id ?? frame.activeLayerId;
+    const idx = frame.layers.findIndex((l) => l.id === targetId);
+    if (idx <= 0) {
+      this.callbacks.onToast?.('There is no layer below to merge into.', 'info');
+      return;
+    }
+    const lower = frame.layers[idx - 1];
+    const upper = frame.layers[idx];
+    if (lower.locked) {
+      this.callbacks.onToast?.('The layer below is locked.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const mergedCanvas = makeCanvas(this.width, this.height);
+    const fakeFrame: InternalFrame = { id: 'merge', layers: [lower, upper], activeLayerId: lower.id };
+    this.renderFrameTo(fakeFrame, mergedCanvas.getContext('2d')!);
+    const merged: InternalLayer = {
+      ...lower,
+      canvas: mergedCanvas,
+      opacity: 1,
+      blendMode: 'source-over',
+      clipping: false,
+      alphaLock: false,
+      visible: true,
+      locked: lower.locked,
+    };
+    frame.layers.splice(idx - 1, 2, merged);
+    frame.activeLayerId = merged.id;
+    this.pushHistory('Merge down', prev, this.layerBytes());
+  }
+
+  moveLayer(id: string, dir: 1 | -1) {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      const idx = this.layerTracks.findIndex((t) => t.id === id);
+      const to = idx + dir;
+      if (idx < 0 || to < 0 || to >= this.layerTracks.length) return;
+      const prev = this.snapshot();
+      const [track] = this.layerTracks.splice(idx, 1);
+      this.layerTracks.splice(to, 0, track);
+      this.ghostKey = '';
+      this.pushHistory(dir > 0 ? 'Move layer up' : 'Move layer down', prev, 0);
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const idx = frame.layers.findIndex((l) => l.id === id);
+    const to = idx + dir;
+    if (idx < 0 || to < 0 || to >= frame.layers.length) return;
+    const prev = this.snapshot();
+    const [layer] = frame.layers.splice(idx, 1);
+    frame.layers.splice(to, 0, layer);
+    this.pushHistory(dir > 0 ? 'Move layer up' : 'Move layer down', prev, 0);
+  }
+
+  renameLayer(id: string, name: string) {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      const track = this.layerTracks.find((t) => t.id === id);
+      if (!track) return;
+      const clean = name.trim().slice(0, 48);
+      if (!clean || clean === track.name) return;
+      const prev = this.snapshot();
+      track.name = clean;
+      this.syncWholeTrack(track);
+      this.pushHistory('Rename layer', prev, 0);
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const layer = frame.layers.find((l) => l.id === id);
+    if (!layer) return;
+    const clean = name.trim().slice(0, 48);
+    if (!clean || clean === layer.name) return;
+    const prev = this.snapshot();
+    layer.name = clean;
+    this.pushHistory('Rename layer', prev, 0);
+  }
+
+  applyLayerMeta(id: string, patch: Partial<Pick<InternalLayer, 'visible' | 'locked' | 'alphaLock' | 'clipping' | 'blendMode'>>, label: string) {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      const track = this.layerTracks.find((t) => t.id === id);
+      if (!track) return;
+      const prev = this.snapshot();
+      Object.assign(track, patch);
+      this.syncWholeTrack(track);
+      this.ghostKey = '';
+      this.pushHistory(label, prev, 0);
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const layer = frame.layers.find((l) => l.id === id);
+    if (!layer) return;
+    const prev = this.snapshot();
+    Object.assign(layer, patch);
+    this.pushHistory(label, prev, 0);
+  }
+
+  updateLayerLive(id: string, patch: Partial<Pick<InternalLayer, 'opacity' | 'blendMode'>>) {
+    if (this.inLayerTimeline()) {
+      const track = this.layerTracks.find((t) => t.id === id);
+      if (!track) return;
+      Object.assign(track, patch);
+      this.syncWholeTrack(track);
+      if (this.pendingInteraction) this.pendingInteraction.dirty = true;
+      this.docVersion++;
+      this.ghostKey = '';
+      this.emitDoc();
+      this.requestRender();
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const layer = frame.layers.find((l) => l.id === id);
+    if (!layer) return;
+    Object.assign(layer, patch);
+    if (this.pendingInteraction) this.pendingInteraction.dirty = true;
+    this.docVersion++;
+    this.ghostKey = '';
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  /* ================================================================ */
+  /*  Frames & animation                                              */
+  /* ================================================================ */
+
+  setActiveFrame(id: string) {
+    if (this.mode !== 'animate' || !this.animationInitialized) return;
+    if (this.inLayerTimeline()) {
+      const m = /^col_(\d+)$/.exec(id);
+      if (m) this.setActiveColumn(Number(m[1]) - 1);
+      return;
+    }
+    if (this.playback.playing) this.stopPlaybackInternal();
+    if (!this.frames.some((f) => f.id === id) || id === this.activeFrameId) return;
+    this.activeFrameId = id;
+    this.selection = null;
+    this.ghostKey = '';
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  /* ---------------- Layer-keyframe timeline actions ---------------- */
+
+  /** Move the playhead to a frame column in the layer timeline. */
+  setActiveColumn(column: number) {
+    if (!this.inLayerTimeline()) return;
+    const wasPlaying = this.playback.playing;
+    if (wasPlaying) this.stopPlaybackInternal();
+    const col = clamp(Math.round(column), 0, Math.max(0, this.layerFrameCount - 1));
+    if (col === this.activeColumn) {
+      if (wasPlaying) {
+        this.emitDoc();
+        this.requestRender();
+      }
+      return;
+    }
+    this.activeColumn = col;
+    this.selection = null;
+    this.ghostKey = '';
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  /** Select a layer row and a frame cell together (clicking a timeline cell). */
+  setTimelineCell(trackId: string, column: number) {
+    if (!this.inLayerTimeline() || this.gesture) return;
+    if (!this.layerTracks.some((t) => t.id === trackId)) return;
+    const wasPlaying = this.playback.playing;
+    if (wasPlaying) this.stopPlaybackInternal();
+    const col = clamp(Math.round(column), 0, Math.max(0, this.layerFrameCount - 1));
+    if (trackId === this.activeTrackId && col === this.activeColumn && !wasPlaying) return;
+    this.activeTrackId = trackId;
+    this.activeColumn = col;
+    this.selection = null;
+    this.ghostKey = '';
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  /**
+   * Insert a keyframe on the active layer row at the playhead.
+   * - `blank = false` clones the currently visible drawing into a new
+   *   independent keyframe, so you can tweak the previous drawing.
+   * - `blank = true` creates a new empty keyframe.
+   * Drawing on a held (non-keyframe) cell edits the keyframe that owns it;
+   * inserting a keyframe first gives that frame its own illustration layer.
+   */
+  insertKeyframe(blank = false) {
+    if (!this.inLayerTimeline() || this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    const track = this.getActiveTrack();
+    if (!track) return;
+    const col = clamp(this.activeColumn, 0, Math.max(0, this.layerFrameCount - 1));
+    const existing = track.keyframes.find((k) => k.frame === col);
+    if (existing) {
+      if (!blank) {
+        this.callbacks.onToast?.('This layer already has a keyframe at this frame.', 'info');
+        return;
+      }
+      const prev = this.snapshot();
+      existing.layer.canvas = makeCanvas(this.width, this.height);
+      this.ghostKey = '';
+      this.pushHistory('Blank keyframe', prev, this.layerBytes());
+      return;
+    }
+    if (track.keyframes.length >= MAX_TRACK_KEYFRAMES) {
+      this.callbacks.onToast?.(`A layer can hold up to ${MAX_TRACK_KEYFRAMES} keyframes.`, 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const src = this.resolveTrackKeyframe(track, col);
+    const canvas = blank
+      ? makeCanvas(this.width, this.height)
+      : cloneCanvas(src ? src.layer.canvas : makeCanvas(this.width, this.height));
+    const kf = this.makeTrackKeyframe(track, col, canvas);
+    track.keyframes.push(kf);
+    track.keyframes.sort((a, b) => a.frame - b.frame);
+    this.ghostKey = '';
+    this.pushHistory(blank ? 'Insert blank keyframe' : 'Insert keyframe', prev, this.layerBytes());
+  }
+
+  /**
+   * Clear the keyframe at the playhead on the active layer row. The cell then
+   * becomes a held frame showing the previous keyframe (frame 1 stays as a
+   * blank keyframe because every row needs a base keyframe).
+   */
+  clearKeyframe() {
+    if (!this.inLayerTimeline() || this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    const track = this.getActiveTrack();
+    if (!track) return;
+    const col = clamp(this.activeColumn, 0, Math.max(0, this.layerFrameCount - 1));
+    const kf = track.keyframes.find((k) => k.frame === col);
+    if (!kf) {
+      this.callbacks.onToast?.('This is a held frame. Insert a keyframe first to edit it on its own.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    if (col === 0) {
+      kf.layer.canvas = makeCanvas(this.width, this.height);
+      this.ghostKey = '';
+      this.pushHistory('Clear keyframe', prev, this.layerBytes());
+    } else {
+      track.keyframes = track.keyframes.filter((k) => k.frame !== col);
+      this.ghostKey = '';
+      this.pushHistory('Clear keyframe', prev, 0);
+    }
+  }
+
+  /** Insert a plain frame column after the playhead, shifting later keyframes right (F5). */
+  insertFrameColumn() {
+    if (!this.inLayerTimeline() || this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    if (this.layerFrameCount >= MAX_LAYER_FRAMES) {
+      this.callbacks.onToast?.(`The timeline can hold up to ${MAX_LAYER_FRAMES} frames.`, 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const pos = clamp(this.activeColumn + 1, 0, this.layerFrameCount);
+    for (const track of this.layerTracks) {
+      for (const k of track.keyframes) {
+        if (k.frame >= pos) k.frame++;
+      }
+      track.keyframes.sort((a, b) => a.frame - b.frame);
+    }
+    this.layerFrameCount++;
+    this.activeColumn = clamp(pos, 0, this.layerFrameCount - 1);
+    this.selection = null;
+    this.ghostKey = '';
+    this.pushHistory('Insert frame', prev, 0);
+  }
+
+  /** Delete a frame column from the layer timeline, shifting later keyframes left. */
+  removeFrameColumn(column?: number) {
+    if (!this.inLayerTimeline() || this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    if (this.layerFrameCount <= 1) {
+      this.callbacks.onToast?.('An animation needs at least one frame.', 'info');
+      return;
+    }
+    const col = clamp(Math.round(column ?? this.activeColumn), 0, this.layerFrameCount - 1);
+    const prev = this.snapshot();
+    for (const track of this.layerTracks) {
+      track.keyframes = track.keyframes.filter((k) => k.frame !== col);
+      for (const k of track.keyframes) {
+        if (k.frame > col) k.frame--;
+      }
+      track.keyframes.sort((a, b) => a.frame - b.frame);
+      // Every row keeps a base keyframe at frame 1. If removing the first frame
+      // removed it, the next keyframe has shifted to 0; otherwise add a blank
+      // base keyframe (e.g. a row that only existed at frame 1).
+      if (!track.keyframes.some((k) => k.frame === 0)) {
+        track.keyframes.push(this.makeTrackKeyframe(track, 0));
+        track.keyframes.sort((a, b) => a.frame - b.frame);
+      }
+      this.syncWholeTrack(track);
+    }
+    this.layerFrameCount = Math.max(1, this.layerFrameCount - 1);
+    this.activeColumn = clamp(this.activeColumn > col ? this.activeColumn - 1 : this.activeColumn, 0, this.layerFrameCount - 1);
+    this.selection = null;
+    this.ghostKey = '';
+    this.pushHistory('Delete frame', prev, 0);
+  }
+
+  /**
+   * Add a frame after the current one. The new
+   * frame copies the current frame's separate animation layers by default so
+   * you can tweak the previous drawing; pass false for an empty frame.
+   */
+  addFrame(duplicate = true) {
+    if (this.mode !== 'animate' || !this.animationInitialized) return;
+    if (this.inLayerTimeline()) return;
+    if (this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    const curIdx = this.getActiveFrameIndex();
+    const cur = this.getActiveFrame();
+    const prev = this.snapshot();
+    let frame: InternalFrame;
+    if (duplicate) {
+      const idMap = new Map<string, string>();
+      const layers = cur.layers.map((l) => {
+        const nid = uid('ly');
+        idMap.set(l.id, nid);
+        return { ...l, id: nid, locked: false, canvas: l.canvas };
+      });
+      frame = {
+        id: uid('fr'),
+        layers,
+        activeLayerId: idMap.get(cur.activeLayerId) ?? layers[layers.length - 1].id,
+      };
+    } else {
+      frame = this.createBlankAnimationFrame();
+    }
+    this.frames.splice(curIdx + 1, 0, frame);
+    this.activeFrameId = frame.id;
+    this.selection = null;
+    this.pushHistory(duplicate ? 'Add frame' : 'Add blank frame', prev, duplicate ? 0 : this.layerBytes());
+  }
+
+  duplicateFrame(id?: string) {
+    if (this.mode !== 'animate' || !this.animationInitialized) return;
+    if (this.inLayerTimeline()) return;
+    if (this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    const srcId = id ?? this.activeFrameId;
+    const curIdx = this.frames.findIndex((f) => f.id === srcId);
+    if (curIdx < 0) return;
+    const src = this.frames[curIdx];
+    const prev = this.snapshot();
+    const idMap = new Map<string, string>();
+    const layers = src.layers.map((l) => {
+      const nid = uid('ly');
+      idMap.set(l.id, nid);
+      return { ...l, id: nid, locked: false, canvas: l.canvas };
+    });
+    const frame: InternalFrame = {
+      id: uid('fr'),
+      layers,
+      activeLayerId: idMap.get(src.activeLayerId) ?? layers[layers.length - 1].id,
+    };
+    this.frames.splice(curIdx + 1, 0, frame);
+    this.activeFrameId = frame.id;
+    this.selection = null;
+    this.pushHistory('Duplicate frame', prev, 0);
+  }
+
+  deleteFrame(id?: string) {
+    if (this.mode !== 'animate' || !this.animationInitialized) return;
+    if (this.inLayerTimeline()) return;
+    if (this.gesture) return;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    if (this.frames.length <= 1) {
+      this.callbacks.onToast?.('An animation needs at least one frame.', 'info');
+      return;
+    }
+    const targetId = id ?? this.activeFrameId;
+    const idx = this.frames.findIndex((f) => f.id === targetId);
+    if (idx < 0) return;
+    const prev = this.snapshot();
+    this.frames.splice(idx, 1);
+    if (this.activeFrameId === targetId) {
+      const next = this.frames[Math.min(idx, this.frames.length - 1)];
+      this.activeFrameId = next.id;
+    }
+    this.selection = null;
+    this.pushHistory('Delete frame', prev, 0);
+  }
+
+  moveFrame(from: number, to: number) {
+    if (this.mode !== 'animate' || !this.animationInitialized) return;
+    if (this.inLayerTimeline()) return;
+    if (this.gesture) return;
+    this.stopPlaybackInternal();
+    const n = this.frames.length;
+    if (from === to || from < 0 || from >= n) return;
+    const target = clamp(to, 0, n - 1);
+    if (target === from) return;
+    this.closePendingBeforeAction();
+    const prev = this.snapshot();
+    const [f] = this.frames.splice(from, 1);
+    this.frames.splice(target, 0, f);
+    this.pushHistory('Reorder frames', prev, 0);
+  }
+
+  stepFrame(dir: 1 | -1) {
+    const n = this.getAnimationFrameCount();
+    if (this.mode !== 'animate' || !this.animationInitialized || n < 2) return;
+    if (this.playback.playing) this.stopPlaybackInternal();
+    const idx = (this.getActiveFrameIndex() + dir + n) % n;
+    if (this.inLayerTimeline()) this.setActiveColumn(idx);
+    else this.setActiveFrame(this.frames[idx].id);
+  }
+
+  /** Sequence used for playback, starting at the active frame. */
+  private buildPlaybackOrder(mode: PlayMode, start: number, n: number): { order: number[]; cyclic: boolean } {
+    if (n <= 1) return { order: [0], cyclic: mode !== 'once' };
+    const fwd: number[] = [];
+    for (let i = start; i < n; i++) fwd.push(i);
+    if (mode === 'loop') {
+      for (let i = 0; i < start; i++) fwd.push(i);
+      return { order: fwd, cyclic: true };
+    }
+    if (mode === 'once') return { order: fwd, cyclic: false };
+    // ping-pong: forward to the end, back to 0, then up to start - 1
+    const order = [...fwd];
+    for (let i = n - 2; i >= 0; i--) order.push(i);
+    for (let i = 1; i < start; i++) order.push(i);
+    return { order, cyclic: true };
+  }
+
+  /** Sequence used for exporting an animation (always from frame 0). */
+  getExportSequence(): number[] {
+    if (!this.animationInitialized) return [0];
+    const n = this.getAnimationFrameCount();
+    if (n <= 1) return [0];
+    const base = Array.from({ length: n }, (_, i) => i);
+    if (this.playMode === 'pingpong') {
+      return [...base, ...Array.from({ length: n - 2 }, (_, i) => n - 2 - i)];
+    }
+    return base;
+  }
+
+  togglePlay() {
+    if (this.playback.playing) this.pausePlayback();
+    else this.play();
+  }
+
+  play() {
+    if (this.playback.playing) return;
+    if (this.mode !== 'animate' || !this.animationInitialized || this.getAnimationFrameCount() < 2) {
+      this.callbacks.onToast?.('Add a second frame to preview your animation.', 'info');
+      return;
+    }
+    if (this.gesture) this.finishGesture();
+    const n = this.getAnimationFrameCount();
+    const start = this.getActiveFrameIndex();
+    const { order, cyclic } = this.buildPlaybackOrder(this.playMode, start, n);
+    this.playback.playing = true;
+    this.playback.order = order;
+    this.playback.cycleStart = 0;
+    this.playback.pos = 0;
+    this.playback.elapsed = 0;
+    this.playback.lastTs = performance.now();
+    this.playback.frameIndex = order[0];
+    this.callbacks.onPlayback?.({ playing: true, frameIndex: order[0] });
+    this.updateCursor();
+    this.requestRender();
+    this.playback.raf = requestAnimationFrame(this.playbackTick);
+  }
+
+  pausePlayback() {
+    if (!this.playback.playing) return;
+    this.stopPlaybackInternal();
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  stopPlayback() {
+    this.pausePlayback();
+  }
+
+  private stopPlaybackInternal() {
+    const wasPlaying = this.playback.playing;
+    if (this.playback.raf) cancelAnimationFrame(this.playback.raf);
+    this.playback.raf = 0;
+    this.playback.playing = false;
+    this.playback.frameIndex = null;
+    this.playback.order = [];
+    this.playback.pos = 0;
+    if (this.viewCanvas) this.updateCursor();
+    if (wasPlaying) this.callbacks.onPlayback?.({ playing: false, frameIndex: null });
+  }
+
+  private playbackTick = (ts: number) => {
+    const pb = this.playback;
+    if (!pb.playing) return;
+    const frameMs = 1000 / this.fps;
+    const dt = Math.min(120, ts - pb.lastTs);
+    pb.lastTs = ts;
+    pb.elapsed += dt;
+    let changed = false;
+    while (pb.elapsed >= frameMs) {
+      pb.elapsed -= frameMs;
+      pb.pos++;
+      if (pb.pos >= pb.order.length) {
+        const cyclic = this.playMode !== 'once';
+        // rebuild order for loop/pingpong from the appropriate start
+        const n = this.getAnimationFrameCount();
+        if (this.playMode === 'loop') {
+          const start = this.getActiveFrameIndex();
+          pb.order = this.buildPlaybackOrder('loop', start, n).order;
+        } else if (this.playMode === 'pingpong') {
+          const start = this.getActiveFrameIndex();
+          pb.order = this.buildPlaybackOrder('pingpong', start, n).order;
+        }
+        pb.pos = 0;
+        if (!cyclic) {
+          this.pausePlayback();
+          return;
+        }
+      }
+      pb.frameIndex = pb.order[pb.pos];
+      changed = true;
+    }
+    if (changed) {
+      this.callbacks.onPlayback?.({ playing: true, frameIndex: pb.frameIndex });
+      this.requestRender();
+    }
+    pb.raf = requestAnimationFrame(this.playbackTick);
+  };
+
+  /* ================================================================ */
+  /*  Pointer input                                                   */
+  /* ================================================================ */
+
+  private onContextMenu = (e: Event) => e.preventDefault();
+
+  private onPointerLeave = () => {
+    // cursor ring is handled in React; nothing to do for the engine
+  };
+
+  private eventPressure(e: PointerEvent): number {
+    if (e.pointerType === 'pen') {
+      if (e.pressure > 0.001) return clamp(e.pressure, 0.05, 1);
+      return 0.55;
+    }
+    return 0.78;
+  }
+
+  private onWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    if (this.playback.playing) return;
+    if (e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      // Shift + mouse wheel rotates the canvas.
+      const delta = (Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX) * 0.0022;
+      this.rotateAt(e.clientX, e.clientY, delta);
+    } else {
+      // Mouse wheel / pinch zooms around the pointer.
+      const factor = clamp(Math.exp(-e.deltaY * 0.0016), 0.45, 2.2);
+      this.zoomAt(e.clientX, e.clientY, factor);
+    }
+  };
+
+  private onPointerDown = (e: PointerEvent) => {
+    const canvas = this.viewCanvas;
+    if (!canvas || this.playback.playing) return;
+    if (this.gesture) return;
+    // Quick Eyedropper: right-click picks a color without changing tools.
+    if (e.pointerType === 'mouse' && e.button === 2) {
+      e.preventDefault();
+      this.pickColor(this.clientToDoc(e.clientX, e.clientY));
+      return;
+    }
+    if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 1) return;
+    e.preventDefault();
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    const pt = this.clientToDoc(e.clientX, e.clientY);
+
+    // Ctrl/Alt + drag changes the active brush size.
+    if ((e.ctrlKey || e.metaKey) && e.altKey && (this.activeTool === 'brush' || this.activeTool === 'eraser' || this.activeTool === 'smudge')) {
+      const tool = this.activeTool;
+      const startSize = tool === 'eraser' ? this.eraser.size : tool === 'smudge' ? this.smudge.size : this.brush.size;
+      this.gesture = { kind: 'resize-brush', pointerId: e.pointerId, startX: e.clientX, startSize, tool };
+      this.updateCursor();
+      return;
+    }
+
+    // Hold Shift+Space (or R and drag) to rotate the canvas.
+    if (this.heldKey === 'rotate' || (this.spaceDown && e.shiftKey)) {
+      const rect = canvas.getBoundingClientRect();
+      const ang = Math.atan2(e.clientY - (rect.top + rect.height / 2), e.clientX - (rect.left + rect.width / 2));
+      this.gesture = { kind: 'rotate', pointerId: e.pointerId, lastAngle: ang };
+      this.updateCursor();
+      return;
+    }
+
+    // Hold Alt+Space (or Z and drag) to zoom the canvas.
+    if (this.heldKey === 'zoom' || (this.spaceDown && e.altKey)) {
+      this.gesture = { kind: 'zoom-drag', pointerId: e.pointerId, lastY: e.clientY };
+      this.updateCursor();
+      return;
+    }
+
+    // Pan: hand tool, Space+drag, or middle mouse button
+    if (this.spaceDown || this.activeTool === 'hand' || e.button === 1) {
+      this.gesture = { kind: 'pan', pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY };
+      this.updateCursor();
+      return;
+    }
+
+    // Eyedropper tool, or Alt+click as a shortcut
+    if (e.altKey || this.activeTool === 'eyedropper') {
+      this.pickColor(pt);
+      this.gesture = { kind: 'eyedrop', pointerId: e.pointerId };
+      return;
+    }
+
+    if (this.activeTool === 'zoom') {
+      this.zoomAt(e.clientX, e.clientY, e.altKey ? 1 / 1.4 : 1.4);
+      return;
+    }
+
+    if (this.activeTool === 'select') {
+      this.startSelectGesture(e, pt);
+      return;
+    }
+
+    if (this.activeTool === 'text') {
+      const layer = this.getActiveLayer();
+      if (!layer) return;
+      if (layer.locked) {
+        this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to add text.', 'info');
+        return;
+      }
+      this.callbacks.onRequestText?.({ x: pt.x, y: pt.y });
+      return;
+    }
+
+    const layer = this.getActiveLayer();
+    if (!layer) return;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to start drawing.', 'info');
+      return;
+    }
+    if (this.selection && !pointInRect(pt, this.selection)) {
+      this.callbacks.onToast?.('Your selection is active. Draw inside it, or press Ctrl+D to deselect.', 'info');
+      return;
+    }
+
+    switch (this.activeTool) {
+      case 'brush':
+      case 'eraser':
+        this.startStrokeGesture(e, pt, layer);
+        break;
+      case 'smudge':
+        this.startSmudgeGesture(e, pt, layer);
+        break;
+      case 'bucket':
+        this.bucketFillAt(pt, layer);
+        break;
+      case 'gradient':
+        this.startGradientGesture(e, pt, layer);
+        break;
+      case 'shape':
+        this.startShapeGesture(e, pt, layer);
+        break;
+      default:
+        break;
+    }
+  };
+
+  private onPointerMove = (e: PointerEvent) => {
+    const g = this.gesture;
+    if (!g || g.pointerId !== e.pointerId) return;
+    switch (g.kind) {
+      case 'pan': {
+        const dx = e.clientX - g.lastX;
+        const dy = e.clientY - g.lastY;
+        g.lastX = e.clientX;
+        g.lastY = e.clientY;
+        this.panBy(dx, dy);
+        return;
+      }
+      case 'stroke': {
+        const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+        const events: PointerEvent[] = coalesced.length ? coalesced : [e];
+        for (const ev of events) {
+          const pt = this.clientToDoc(ev.clientX, ev.clientY);
+          this.processStrokePoint(g, pt, this.eventPressure(ev));
+        }
+        if (g.dirty) this.requestRender();
+        return;
+      }
+      case 'smudge': {
+        const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+        const events: PointerEvent[] = coalesced.length ? coalesced : [e];
+        for (const ev of events) this.processSmudgePoint(g, this.clientToDoc(ev.clientX, ev.clientY));
+        if (g.changed) this.requestRender();
+        return;
+      }
+      case 'shape': {
+        g.end = this.clientToDoc(e.clientX, e.clientY);
+        g.shift = e.shiftKey;
+        this.redrawShape(g);
+        this.requestRender();
+        return;
+      }
+      case 'gradient': {
+        g.end = this.clientToDoc(e.clientX, e.clientY);
+        g.shift = e.shiftKey;
+        this.redrawGradient(g);
+        this.requestRender();
+        return;
+      }
+      case 'select-new': {
+        const pt = this.clientToDoc(e.clientX, e.clientY);
+        const r = normRect(g.start, pt);
+        const x = clamp(r.x, 0, this.width);
+        const y = clamp(r.y, 0, this.height);
+        const x2 = clamp(r.x + r.w, 0, this.width);
+        const y2 = clamp(r.y + r.h, 0, this.height);
+        this.selection = { x, y, w: x2 - x, h: y2 - y };
+        this.requestRender();
+        return;
+      }
+      case 'select-move': {
+        const pt = this.clientToDoc(e.clientX, e.clientY);
+        const dx = Math.round(pt.x - g.start.x);
+        const dy = Math.round(pt.y - g.start.y);
+        if (dx === 0 && dy === 0) return;
+        g.moved = true;
+        const nx = g.baseSel.x + dx;
+        const ny = g.baseSel.y + dy;
+        this.selection = { ...g.baseSel, x: nx, y: ny };
+        this.redrawSelectionMove(g, nx, ny);
+        this.requestRender();
+        return;
+      }
+      case 'rotate': {
+        const canvas = this.viewCanvas;
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        const ang = Math.atan2(e.clientY - (rect.top + rect.height / 2), e.clientX - (rect.left + rect.width / 2));
+        let delta = ang - g.lastAngle;
+        while (delta > Math.PI) delta -= Math.PI * 2;
+        while (delta < -Math.PI) delta += Math.PI * 2;
+        g.lastAngle = ang;
+        this.rotateAt(e.clientX, e.clientY, delta);
+        return;
+      }
+      case 'zoom-drag': {
+        const deltaY = g.lastY - e.clientY;
+        g.lastY = e.clientY;
+        if (deltaY !== 0) this.zoomAt(e.clientX, e.clientY, clamp(Math.exp(deltaY * 0.006), 0.5, 2));
+        return;
+      }
+      case 'resize-brush': {
+        const maxSize = g.tool === 'smudge' ? 240 : 320;
+        const next = clamp(Math.round(g.startSize + (e.clientX - g.startX) * 0.4), 1, maxSize);
+        this.callbacks.onResizeBrush?.(next, g.tool);
+        return;
+      }
+      default:
+        return;
+    }
+  };
+
+  private onPointerUp = (e: PointerEvent) => {
+    const g = this.gesture;
+    if (!g || g.pointerId !== e.pointerId) return;
+    if (g.kind === 'stroke') {
+      // finalise with the exact pointer-up position
+      const pt = this.clientToDoc(e.clientX, e.clientY);
+      this.processStrokePoint(g, pt, this.eventPressure(e), true);
+    } else if (g.kind === 'smudge') {
+      this.processSmudgePoint(g, this.clientToDoc(e.clientX, e.clientY));
+    } else if (g.kind === 'shape') {
+      g.end = this.clientToDoc(e.clientX, e.clientY);
+      this.redrawShape(g);
+    } else if (g.kind === 'gradient') {
+      g.end = this.clientToDoc(e.clientX, e.clientY);
+      g.shift = e.shiftKey;
+      this.redrawGradient(g);
+    }
+    this.finishGesture();
+    try {
+      this.viewCanvas?.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  private onPointerCancel = (e: PointerEvent) => {
+    const g = this.gesture;
+    if (!g || g.pointerId !== e.pointerId) return;
+    this.finishGesture();
+  };
+
+  private finishGesture() {
+    const g = this.gesture;
+    if (!g) return;
+    this.gesture = null;
+    switch (g.kind) {
+      case 'stroke': {
+        if (g.changed) {
+          this.flushStrokePreview(g);
+          // Alpha-locked, erasing and fully transparent strokes can be visual no-ops
+          // (e.g. painting where an alpha-locked layer is empty). Don't pollute undo.
+          const needsCheck = g.alphaLock || g.erase || g.color.a <= 0.003;
+          if (needsCheck && !this.canvasesDiffer(g.original, g.working)) {
+            g.layer.canvas = g.original;
+            this.requestRender();
+            break;
+          }
+          this.pushHistory(g.erase ? 'Eraser stroke' : 'Brush stroke', g.prev, 0);
+        } else {
+          g.layer.canvas = g.original;
+          this.requestRender();
+        }
+        break;
+      }
+      case 'smudge': {
+        if (g.changed) {
+          this.pushHistory('Smudge stroke', g.prev, 0);
+        } else {
+          g.layer.canvas = g.original;
+          this.requestRender();
+        }
+        break;
+      }
+      case 'shape': {
+        const dist = Math.hypot(g.end.x - g.start.x, g.end.y - g.start.y);
+        if (dist < 1.5 || !g.changed) {
+          g.layer.canvas = g.original;
+          this.requestRender();
+        } else {
+          this.pushHistory('Shape', g.prev, 0);
+        }
+        break;
+      }
+      case 'gradient': {
+        const dist = Math.hypot(g.end.x - g.start.x, g.end.y - g.start.y);
+        if (dist < 1.5 || !g.changed) {
+          g.layer.canvas = g.original;
+          this.requestRender();
+        } else {
+          this.pushHistory('Gradient', g.prev, 0);
+        }
+        break;
+      }
+      case 'select-new': {
+        if (!this.selection || this.selection.w < 3 || this.selection.h < 3) this.selection = null;
+        else this.antsStart = performance.now();
+        this.emitDoc();
+        this.requestRender();
+        break;
+      }
+      case 'select-move': {
+        if (g.moved) {
+          this.selection = {
+            ...g.baseSel,
+            x: this.selection ? this.selection.x : g.baseSel.x,
+            y: this.selection ? this.selection.y : g.baseSel.y,
+          };
+          this.pushHistory('Move selection', g.prev, 0);
+        } else {
+          g.layer.canvas = g.original;
+          this.requestRender();
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    this.updateCursor();
+  }
+
+  /* ---------------- Brush & eraser strokes ---------------- */
+
+  private startStrokeGesture(e: PointerEvent, pt: Point, layer: InternalLayer) {
+    const frame = this.getActiveFrame();
+    const tool: StrokeTool = this.activeTool === 'eraser' ? 'eraser' : 'brush';
+    const erase = tool === 'eraser';
+    if (erase && layer.alphaLock) {
+      this.callbacks.onToast?.('Alpha lock is on. Erasing is disabled for this layer.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const original = layer.canvas;
+    const working = cloneCanvas(original);
+    layer.canvas = working;
+
+    const stroke = this.ensureStroke();
+    const sctx = stroke.ctx;
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.globalAlpha = 1;
+    sctx.globalCompositeOperation = 'source-over';
+    sctx.shadowBlur = 0;
+    sctx.shadowColor = 'transparent';
+    sctx.clearRect(0, 0, this.width, this.height);
+
+    const pressure = this.eventPressure(e);
+    let g: StrokeGesture;
+    if (erase) {
+      const er = this.eraser;
+      g = {
+        kind: 'stroke',
+        pointerId: e.pointerId,
+        tool,
+        prev,
+        frame,
+        layer,
+        original,
+        working,
+        color: { r: 255, g: 255, b: 255, a: 1 },
+        baseSize: er.size,
+        opacity: er.opacity,
+        flow: er.flow,
+        spacing: er.spacing,
+        jitter: 0,
+        style: styleFromEraser(er),
+        blend: 'source-over',
+        pressureSize: er.pressureSize,
+        pressureOpacity: er.pressureOpacity,
+        erase: true,
+        alphaLock: false,
+        stabilizer: er.stabilizer,
+        raw: { ...pt },
+        smooth: { ...pt },
+        smoothPrev: { ...pt },
+        pressure,
+        targetPressure: pressure,
+        carry: 0,
+        stampIndex: 0,
+        changed: false,
+        dirty: false,
+      };
+    } else {
+      const b = this.brush;
+      g = {
+        kind: 'stroke',
+        pointerId: e.pointerId,
+        tool,
+        prev,
+        frame,
+        layer,
+        original,
+        working,
+        color: { ...this.primary },
+        baseSize: b.size,
+        opacity: b.opacity,
+        flow: b.flow,
+        spacing: b.spacing,
+        jitter: b.jitter,
+        style: styleFromBrush(b),
+        blend: b.blend,
+        pressureSize: b.pressureSize,
+        pressureOpacity: b.pressureOpacity,
+        erase: false,
+        alphaLock: layer.alphaLock,
+        stabilizer: b.stabilizer,
+        raw: { ...pt },
+        smooth: { ...pt },
+        smoothPrev: { ...pt },
+        pressure,
+        targetPressure: pressure,
+        carry: 0,
+        stampIndex: 0,
+        changed: false,
+        dirty: false,
+      };
+    }
+    this.gesture = g;
+
+    // Initial dab right under the pointer for a responsive start.
+    const r = effectiveRadius(g.baseSize, g.pressure, g.pressureSize);
+    this.stampBuffer(g, pt.x, pt.y, r, g.pressure);
+    g.changed = true;
+    g.dirty = true;
+    this.requestRender();
+  }
+
+  private stampBuffer(g: StrokeGesture, x: number, y: number, r: number, pressure: number) {
+    const sctx = this.strokeCtx;
+    if (!sctx) return;
+    const flow = effectiveFlow(g.flow, pressure, g.pressureOpacity);
+    sctx.globalAlpha = flow;
+    sctx.globalCompositeOperation = 'source-over';
+    sctx.shadowBlur = 0;
+    sctx.shadowColor = 'transparent';
+    // small random seed for textured tips
+    g.stampIndex++;
+    const seed = (g.stampIndex * 2654435761) >>> 0;
+    let sx = x;
+    let sy = y;
+    let sr = r;
+    if (g.jitter > 0.001) {
+      const amount = clamp(g.jitter, 0, 1) * r * 1.05;
+      sx += (Math.random() - 0.5) * 2 * amount;
+      sy += (Math.random() - 0.5) * 2 * amount;
+      sr *= 1 + (Math.random() - 0.5) * 0.28 * clamp(g.jitter, 0, 1);
+    }
+    stampWithSymmetry(sctx, this.width, this.symmetry, sx, sy, sr, g.color, g.style, seed);
+    sctx.globalAlpha = 1;
+  }
+
+  private processStrokePoint(g: StrokeGesture, raw: Point, pressure: number, final = false) {
+    g.raw = raw;
+    g.targetPressure = clamp(pressure, 0.02, 1);
+    const factor = final ? 1 : 1 - clamp(g.stabilizer, 0, 0.95) * 0.94;
+    g.smoothPrev = { ...g.smooth };
+    g.smooth = {
+      x: g.smooth.x + (raw.x - g.smooth.x) * factor,
+      y: g.smooth.y + (raw.y - g.smooth.y) * factor,
+    };
+    g.pressure += (g.targetPressure - g.pressure) * (final ? 1 : 0.45);
+    const from = g.smoothPrev;
+    const to = g.smooth;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.001) return;
+    let traveled = 0;
+    let guard = 0;
+    while (guard++ < 2000) {
+      const pr = g.pressure;
+      const r = effectiveRadius(g.baseSize, pr, g.pressureSize);
+      const step = Math.max(0.8, r * 2 * clamp(g.spacing, 0.02, 1));
+      if (g.carry + (dist - traveled) < step) break;
+      const need = step - g.carry;
+      traveled += need;
+      const t = clamp(traveled / dist, 0, 1);
+      const x = from.x + dx * t;
+      const y = from.y + dy * t;
+      this.stampBuffer(g, x, y, r, pr);
+      g.carry = 0;
+    }
+    g.carry += dist - traveled;
+    if (g.carry > 400) g.carry = 0;
+    g.changed = true;
+    g.dirty = true;
+  }
+
+  private canvasesDiffer(a: HTMLCanvasElement, b: HTMLCanvasElement): boolean {
+    const actx = a.getContext('2d');
+    const bctx = b.getContext('2d');
+    if (!actx || !bctx) return true;
+    const da = actx.getImageData(0, 0, this.width, this.height).data;
+    const db = bctx.getImageData(0, 0, this.width, this.height).data;
+    const ua = new Uint32Array(da.buffer, da.byteOffset, da.byteLength >> 2);
+    const ub = new Uint32Array(db.buffer, db.byteOffset, db.byteLength >> 2);
+    for (let i = 0; i < ua.length; i++) {
+      if (ua[i] !== ub[i]) return true;
+    }
+    return false;
+  }
+
+  private flushStrokePreview(g: StrokeGesture) {
+    const wctx = g.working.getContext('2d')!;
+    const stroke = this.strokeCanvas;
+    wctx.save();
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.globalAlpha = 1;
+    wctx.globalCompositeOperation = 'source-over';
+    wctx.shadowBlur = 0;
+    wctx.shadowColor = 'transparent';
+    wctx.clearRect(0, 0, this.width, this.height);
+    wctx.drawImage(g.original, 0, 0);
+    if (stroke) {
+      if (this.selection) {
+        const r = rectFromSel(this.selection, this.width, this.height);
+        wctx.beginPath();
+        wctx.rect(r.x, r.y, r.w, r.h);
+        wctx.clip();
+      }
+      wctx.globalAlpha = clamp(g.opacity, 0, 1);
+      if (g.erase) wctx.globalCompositeOperation = 'destination-out';
+      else wctx.globalCompositeOperation = g.alphaLock ? 'source-atop' : g.blend;
+      wctx.drawImage(stroke, 0, 0);
+    }
+    wctx.restore();
+    g.dirty = false;
+  }
+
+  /* ---------------- Smudge ---------------- */
+
+  private sampleCompositePoint(pt: Point): ColorValue {
+    const comp = this.ensureComp();
+    const frame = this.getActiveFrame();
+    this.renderFrameTo(frame, comp.getContext('2d')!);
+    const cctx = comp.getContext('2d')!;
+    const x = clamp(Math.round(pt.x), 0, this.width - 1);
+    const y = clamp(Math.round(pt.y), 0, this.height - 1);
+    const d = cctx.getImageData(x, y, 1, 1).data;
+    return { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+  }
+
+  private startSmudgeGesture(e: PointerEvent, pt: Point, layer: InternalLayer) {
+    if (layer.alphaLock) {
+      this.callbacks.onToast?.('Alpha lock is on. Smudging is disabled for this layer.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const original = layer.canvas;
+    const working = cloneCanvas(original);
+    layer.canvas = working;
+    const carried = this.sampleCompositePoint(pt);
+    const g: SmudgeGesture = {
+      kind: 'smudge',
+      pointerId: e.pointerId,
+      prev,
+      frame: this.getActiveFrame(),
+      layer,
+      original,
+      working,
+      last: { ...pt },
+      carry: 0,
+      carried,
+      size: this.smudge.size,
+      strength: clamp(this.smudge.strength, 0.05, 1),
+      changed: false,
+    };
+    this.gesture = g;
+    this.smudgeDab(g, pt.x, pt.y);
+    g.changed = true;
+    this.requestRender();
+  }
+
+  private smudgeDab(g: SmudgeGesture, x: number, y: number) {
+    const wctx = g.working.getContext('2d')!;
+    const r = Math.max(2, g.size / 2);
+    // pick up color from the layer under the cursor
+    const sx = clamp(Math.round(x - 2), 0, this.width - 1);
+    const sy = clamp(Math.round(y - 2), 0, this.height - 1);
+    try {
+      const w = Math.min(5, this.width - sx);
+      const h = Math.min(5, this.height - sy);
+      const d = wctx.getImageData(sx, sy, w, h).data;
+      let rr = 0;
+      let gg = 0;
+      let bb = 0;
+      let aa = 0;
+      let wsum = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const a = d[i + 3] / 255;
+        if (a <= 0.01) continue;
+        rr += d[i] * a;
+        gg += d[i + 1] * a;
+        bb += d[i + 2] * a;
+        aa += a;
+        wsum += a;
+      }
+      if (wsum > 0.02) {
+        const k = 0.38;
+        g.carried.r += (rr / wsum - g.carried.r) * k;
+        g.carried.g += (gg / wsum - g.carried.g) * k;
+        g.carried.b += (bb / wsum - g.carried.b) * k;
+        g.carried.a += (Math.max(0.25, aa / ((d.length / 4) || 1)) - g.carried.a) * k;
+      }
+    } catch {
+      /* sampling can fail on tainted canvases; imported images are local so this is rare */
+    }
+    if (g.carried.a <= 0.02) return;
+    wctx.save();
+    if (this.selection) {
+      const sr = rectFromSel(this.selection, this.width, this.height);
+      wctx.beginPath();
+      wctx.rect(sr.x, sr.y, sr.w, sr.h);
+      wctx.clip();
+    }
+    const grad = wctx.createRadialGradient(x, y, 0, x, y, r);
+    const c = g.carried;
+    grad.addColorStop(0, `rgba(${c.r}, ${c.g}, ${c.b}, ${Math.min(1, c.a)})`);
+    grad.addColorStop(0.55, `rgba(${c.r}, ${c.g}, ${c.b}, ${Math.min(1, c.a) * 0.55})`);
+    grad.addColorStop(1, `rgba(${c.r}, ${c.g}, ${c.b}, 0)`);
+    wctx.globalAlpha = clamp(g.strength * 0.55, 0.02, 1);
+    wctx.fillStyle = grad;
+    wctx.beginPath();
+    wctx.arc(x, y, r, 0, Math.PI * 2);
+    wctx.fill();
+    wctx.restore();
+  }
+
+  private processSmudgePoint(g: SmudgeGesture, pt: Point) {
+    const dx = pt.x - g.last.x;
+    const dy = pt.y - g.last.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.01) return;
+    const step = Math.max(1.4, g.size * 0.14);
+    let traveled = 0;
+    let guard = 0;
+    while (guard++ < 1500) {
+      const remaining = dist - traveled;
+      if (g.carry + remaining < step) break;
+      const need = step - g.carry;
+      traveled += need;
+      const t = clamp(traveled / dist, 0, 1);
+      this.smudgeDab(g, g.last.x + dx * t, g.last.y + dy * t);
+      g.carry = 0;
+    }
+    g.carry += dist - traveled;
+    g.last = { ...pt };
+    g.changed = true;
+  }
+
+  /* ---------------- Shapes ---------------- */
+
+  private startShapeGesture(e: PointerEvent, pt: Point, layer: InternalLayer) {
+    const prev = this.snapshot();
+    const original = layer.canvas;
+    const working = cloneCanvas(original);
+    layer.canvas = working;
+    const g: ShapeGesture = {
+      kind: 'shape',
+      pointerId: e.pointerId,
+      prev,
+      frame: this.getActiveFrame(),
+      layer,
+      original,
+      working,
+      start: { ...pt },
+      end: { ...pt },
+      shift: e.shiftKey,
+      changed: false,
+    };
+    this.gesture = g;
+  }
+
+  private drawOneShape(ctx: CanvasRenderingContext2D, a: Point, b: Point, shift: boolean, mirror = false) {
+    const s = this.shape;
+    const x1 = a.x;
+    const y1 = a.y;
+    let x2 = b.x;
+    let y2 = b.y;
+    if (shift) {
+      if (s.kind === 'line') {
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+        const len = Math.hypot(dx, dy);
+        x2 = x1 + Math.cos(ang) * len;
+        y2 = y1 + Math.sin(ang) * len;
+      } else {
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const size = Math.max(Math.abs(dx), Math.abs(dy));
+        x2 = x1 + Math.sign(dx || 1) * size;
+        y2 = y1 + Math.sign(dy || 1) * size;
+      }
+    }
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    if (s.kind === 'line') {
+      ctx.strokeStyle = colorToCss(this.primary, 1);
+      ctx.lineWidth = s.strokeWidth;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+    const x = Math.min(x1, x2);
+    const y = Math.min(y1, y2);
+    const w = Math.abs(x2 - x1);
+    const h = Math.abs(y2 - y1);
+    if (s.mode === 'fill' || s.mode === 'both') {
+      ctx.fillStyle = colorToCss(this.primary, 1);
+      if (s.kind === 'rect') ctx.fillRect(x, y, w, h);
+      else {
+        ctx.beginPath();
+        ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    if (s.mode === 'stroke' || s.mode === 'both') {
+      ctx.strokeStyle = colorToCss(this.secondary, 1);
+      ctx.lineWidth = s.strokeWidth;
+      if (s.kind === 'rect') ctx.strokeRect(x, y, w, h);
+      else {
+        ctx.beginPath();
+        ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+    void mirror;
+  }
+
+  private redrawShape(g: ShapeGesture) {
+    const wctx = g.working.getContext('2d')!;
+    wctx.save();
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.globalAlpha = 1;
+    wctx.globalCompositeOperation = 'source-over';
+    wctx.shadowBlur = 0;
+    wctx.shadowColor = 'transparent';
+    wctx.clearRect(0, 0, this.width, this.height);
+    wctx.drawImage(g.original, 0, 0);
+    wctx.globalAlpha = clamp(this.shape.opacity, 0, 1);
+    if (this.selection) {
+      const sr = rectFromSel(this.selection, this.width, this.height);
+      wctx.beginPath();
+      wctx.rect(sr.x, sr.y, sr.w, sr.h);
+      wctx.clip();
+    }
+    this.drawOneShape(wctx, g.start, g.end, g.shift);
+    if (this.symmetry) {
+      this.drawOneShape(
+        wctx,
+        { x: this.width - g.start.x, y: g.start.y },
+        { x: this.width - g.end.x, y: g.end.y },
+        g.shift,
+        true,
+      );
+    }
+    wctx.restore();
+    g.changed = true;
+  }
+
+  /* ---------------- Gradient ---------------- */
+
+  private startGradientGesture(e: PointerEvent, pt: Point, layer: InternalLayer) {
+    const prev = this.snapshot();
+    const original = layer.canvas;
+    const working = cloneCanvas(original);
+    layer.canvas = working;
+    const g: GradientGesture = {
+      kind: 'gradient',
+      pointerId: e.pointerId,
+      prev,
+      frame: this.getActiveFrame(),
+      layer,
+      original,
+      working,
+      start: { ...pt },
+      end: { ...pt },
+      shift: e.shiftKey,
+      changed: false,
+    };
+    this.gesture = g;
+  }
+
+  private redrawGradient(g: GradientGesture) {
+    const wctx = g.working.getContext('2d')!;
+    const gs = this.gradient;
+    wctx.save();
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.globalAlpha = 1;
+    wctx.globalCompositeOperation = 'source-over';
+    wctx.clearRect(0, 0, this.width, this.height);
+    wctx.drawImage(g.original, 0, 0);
+
+    let ex = g.end.x;
+    let ey = g.end.y;
+    if (g.shift) {
+      // constrain to horizontal, vertical or 45Â° like most art tools
+      const dx = ex - g.start.x;
+      const dy = ey - g.start.y;
+      const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+      const len = Math.hypot(dx, dy);
+      ex = g.start.x + Math.cos(ang) * len;
+      ey = g.start.y + Math.sin(ang) * len;
+    }
+    const dist = Math.hypot(ex - g.start.x, ey - g.start.y);
+    if (dist >= 1) {
+      let grad: CanvasGradient;
+      if (gs.type === 'linear') {
+        grad = wctx.createLinearGradient(g.start.x, g.start.y, ex, ey);
+      } else {
+        grad = wctx.createRadialGradient(g.start.x, g.start.y, 0, g.start.x, g.start.y, dist);
+      }
+      const c1 = colorToCss(this.primary, 1);
+      const c2 =
+        gs.mode === 'primary-transparent' ? colorToCss(this.primary, 0) : colorToCss(this.secondary, 1);
+      grad.addColorStop(0, gs.reverse ? c2 : c1);
+      grad.addColorStop(1, gs.reverse ? c1 : c2);
+      wctx.globalAlpha = clamp(gs.opacity, 0, 1);
+      if (this.selection) {
+        const sr = rectFromSel(this.selection, this.width, this.height);
+        wctx.beginPath();
+        wctx.rect(sr.x, sr.y, sr.w, sr.h);
+        wctx.clip();
+      }
+      wctx.fillStyle = grad;
+      wctx.fillRect(0, 0, this.width, this.height);
+    }
+    wctx.restore();
+    g.changed = true;
+  }
+
+  /* ---------------- Bucket fill ---------------- */
+
+  private bucketFillAt(pt: Point, layer: InternalLayer) {
+    const sx = Math.floor(pt.x);
+    const sy = Math.floor(pt.y);
+    if (sx < 0 || sy < 0 || sx >= this.width || sy >= this.height) return;
+    if (this.selection && !pointInRect(pt, this.selection)) return;
+    const prev = this.snapshot();
+    const working = cloneCanvas(layer.canvas);
+    const changed = this.floodFill(working, sx, sy);
+    if (!changed) return;
+    layer.canvas = working;
+    this.pushHistory('Bucket fill', prev, 0);
+  }
+
+  private floodFill(canvas: HTMLCanvasElement, sx: number, sy: number): boolean {
+    const W = this.width;
+    const H = this.height;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true })!;
+    const img = ctx.getImageData(0, 0, W, H);
+    const data = img.data;
+    let x0 = 0;
+    let y0 = 0;
+    let x1 = W;
+    let y1 = H;
+    if (this.selection) {
+      const r = rectFromSel(this.selection, W, H);
+      x0 = r.x;
+      y0 = r.y;
+      x1 = r.x + r.w;
+      y1 = r.y + r.h;
+    }
+    if (sx < x0 || sy < y0 || sx >= x1 || sy >= y1) return false;
+    const si = (sy * W + sx) * 4;
+    const tr = data[si];
+    const tg = data[si + 1];
+    const tb = data[si + 2];
+    const ta = data[si + 3];
+    const fr = Math.round(clamp(this.primary.r, 0, 255));
+    const fg = Math.round(clamp(this.primary.g, 0, 255));
+    const fb = Math.round(clamp(this.primary.b, 0, 255));
+    const fa = Math.round(clamp(this.primary.a, 0, 1) * 255);
+    if (tr === fr && tg === fg && tb === fb && ta === fa) return false;
+
+    const tol = (clamp(this.bucket.tolerance, 0, 100) / 100) * 442;
+    const tol2 = tol * tol;
+    const matches = (i: number): boolean => {
+      const a = data[i + 3];
+      if (a === 0 || ta === 0) {
+        if (a === 0 && ta === 0) return true;
+        // transparent matches only transparent even at maximum tolerance? At tol=100 allow blending/filling everything.
+        if (tol >= 441) return true;
+        return false;
+      }
+      const dr = data[i] - tr;
+      const dg = data[i + 1] - tg;
+      const db = data[i + 2] - tb;
+      const da = (a - ta) * 1.1;
+      return dr * dr + dg * dg + db * db + da * da <= tol2;
+    };
+
+    const setPixel = (p: number) => {
+      const i = p * 4;
+      data[i] = fr;
+      data[i + 1] = fg;
+      data[i + 2] = fb;
+      data[i + 3] = fa;
+    };
+
+    let changed = false;
+    if (!this.bucket.contiguous) {
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const p = y * W + x;
+          if (matches(p * 4)) {
+            setPixel(p);
+            changed = true;
+          }
+        }
+      }
+    } else {
+      const startP = sy * W + sx;
+      if (!matches(si)) return false;
+      const visited = new Uint8Array(W * H);
+      const stack = new Int32Array(W * H);
+      let top = 0;
+      stack[top++] = startP;
+      visited[startP] = 1;
+      while (top > 0) {
+        const p = stack[--top];
+        setPixel(p);
+        changed = true;
+        const x = p % W;
+        const y = (p / W) | 0;
+        if (x > x0) {
+          const n = p - 1;
+          if (!visited[n] && matches(n * 4)) {
+            visited[n] = 1;
+            stack[top++] = n;
+          }
+        }
+        if (x < x1 - 1) {
+          const n = p + 1;
+          if (!visited[n] && matches(n * 4)) {
+            visited[n] = 1;
+            stack[top++] = n;
+          }
+        }
+        if (y > y0) {
+          const n = p - W;
+          if (!visited[n] && matches(n * 4)) {
+            visited[n] = 1;
+            stack[top++] = n;
+          }
+        }
+        if (y < y1 - 1) {
+          const n = p + W;
+          if (!visited[n] && matches(n * 4)) {
+            visited[n] = 1;
+            stack[top++] = n;
+          }
+        }
+      }
+    }
+    if (changed) ctx.putImageData(img, 0, 0);
+    return changed;
+  }
+
+  /* ---------------- Eyedropper ---------------- */
+
+  private pickColor(pt: Point) {
+    if (pt.x < 0 || pt.y < 0 || pt.x >= this.width || pt.y >= this.height) return;
+    const x = clamp(Math.floor(pt.x), 0, this.width - 1);
+    const y = clamp(Math.floor(pt.y), 0, this.height - 1);
+    let d: Uint8ClampedArray;
+    if (this.eyedropper.composite) {
+      const comp = this.ensureComp();
+      const cctx = comp.getContext('2d')!;
+      this.renderFrameTo(this.getActiveFrame(), cctx);
+      d = cctx.getImageData(x, y, 1, 1).data;
+    } else {
+      const layer = this.getActiveLayer();
+      if (!layer) return;
+      d = layer.canvas.getContext('2d')!.getImageData(x, y, 1, 1).data;
+    }
+    const color: ColorValue = { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
+    if (color.a < 0.02) {
+      this.callbacks.onToast?.('That spot is transparent â€” try sampling an opaque pixel.', 'info');
+      return;
+    }
+    this.primary = { ...color, a: color.a < 0.98 ? 1 : color.a };
+    this.callbacks.onPickedColor?.(this.primary);
+  }
+
+  /* ---------------- Selection ---------------- */
+
+  private startSelectGesture(e: PointerEvent, pt: Point) {
+    if (this.selection && pointInRect(pt, this.selection)) {
+      const frame = this.getActiveFrame();
+      const layer = this.getActiveLayer(frame);
+      if (!layer) return;
+      if (layer.locked) {
+        this.callbacks.onToast?.('This layer is locked. Unlock it to move pixels.', 'info');
+        return;
+      }
+      const sr = rectFromSel(this.selection, this.width, this.height);
+      const prev = this.snapshot();
+      const original = layer.canvas;
+      const working = cloneCanvas(original);
+      layer.canvas = working;
+      const floatCanvas = makeCanvas(Math.max(1, sr.w), Math.max(1, sr.h));
+      if (sr.w > 0 && sr.h > 0) {
+        floatCanvas.getContext('2d')!.drawImage(original, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+      }
+      this.gesture = {
+        kind: 'select-move',
+        pointerId: e.pointerId,
+        prev,
+        frame,
+        layer,
+        original,
+        working,
+        floatCanvas,
+        baseSel: { ...this.selection },
+        start: { ...pt },
+        moved: false,
+      };
+      return;
+    }
+    // start a new rectangular selection
+    if (this.selection) {
+      this.selection = null;
+      this.emitDoc();
+    }
+    this.gesture = { kind: 'select-new', pointerId: e.pointerId, start: { ...pt } };
+    this.requestRender();
+  }
+
+  private redrawSelectionMove(g: SelectMoveGesture, nx: number, ny: number) {
+    const wctx = g.working.getContext('2d')!;
+    const sr = rectFromSel(g.baseSel, this.width, this.height);
+    wctx.save();
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.globalAlpha = 1;
+    wctx.globalCompositeOperation = 'source-over';
+    wctx.clearRect(0, 0, this.width, this.height);
+    wctx.drawImage(g.original, 0, 0);
+    wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
+    wctx.drawImage(g.floatCanvas, nx, ny);
+    wctx.restore();
+  }
+
+  deselect() {
+    if (!this.selection) return;
+    this.selection = null;
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  selectAll() {
+    if (this.gesture) return;
+    this.selection = { x: 0, y: 0, w: this.width, h: this.height };
+    this.antsStart = performance.now();
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  copySelection(): boolean {
+    if (!this.selection) {
+      this.callbacks.onToast?.('Select an area first (M).', 'info');
+      return false;
+    }
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) return false;
+    const sr = rectFromSel(this.selection, this.width, this.height);
+    const c = makeCanvas(Math.max(1, sr.w), Math.max(1, sr.h));
+    if (sr.w > 0 && sr.h > 0) c.getContext('2d')!.drawImage(layer.canvas, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+    this.clipboard = { canvas: c };
+    // best-effort system clipboard copy
+    try {
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+        c.toBlob((blob) => {
+          if (blob) navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]).catch(() => {});
+        }, 'image/png');
+      }
+    } catch {
+      /* ignore */
+    }
+    return true;
+  }
+
+  cutSelection() {
+    if (!this.selection) {
+      this.callbacks.onToast?.('Select an area first (M).', 'info');
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) return;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked.', 'info');
+      return;
+    }
+    if (!this.copySelection()) return;
+    this.clearSelectionPixels('Cut selection', true);
+  }
+
+  clearSelectionPixels(label = 'Clear selection', keepSelection = true) {
+    if (!this.selection) return;
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) return;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked.', 'info');
+      return;
+    }
+    const sr = rectFromSel(this.selection, this.width, this.height);
+    if (sr.w <= 0 || sr.h <= 0) return;
+    const prev = this.snapshot();
+    const working = cloneCanvas(layer.canvas);
+    const wctx = working.getContext('2d')!;
+    wctx.save();
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.globalCompositeOperation = 'source-over';
+    wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
+    wctx.restore();
+    layer.canvas = working;
+    if (!keepSelection) this.selection = null;
+    this.pushHistory(label, prev, 0);
+  }
+
+  hasClipboard(): boolean {
+    return !!this.clipboard;
+  }
+
+  pasteClipboard() {
+    if (!this.clipboard) {
+      this.callbacks.onToast?.('Nothing to paste yet. Copy a selection first (Ctrl+C) or paste an image from your clipboard.', 'info');
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) return;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked.', 'info');
+      return;
+    }
+    const clip = this.clipboard.canvas;
+    const prev = this.snapshot();
+    const working = cloneCanvas(layer.canvas);
+    const wctx = working.getContext('2d')!;
+    let px: number;
+    let py: number;
+    if (this.selection) {
+      px = Math.round(this.selection.x);
+      py = Math.round(this.selection.y);
+    } else {
+      px = Math.round((this.width - clip.width) / 2);
+      py = Math.round((this.height - clip.height) / 2);
+    }
+    wctx.drawImage(clip, px, py);
+    layer.canvas = working;
+    this.selection = {
+      x: clamp(px, -clip.width, this.width),
+      y: clamp(py, -clip.height, this.height),
+      w: clip.width,
+      h: clip.height,
+    };
+    this.antsStart = performance.now();
+    this.pushHistory('Paste', prev, 0);
+  }
+
+  /** Paste an image from the system clipboard or drop as a new layer. */
+  async importImage(file: Blob, name = 'Imported image') {
+    try {
+      const img = await decodeBlob(file);
+      const iw = 'width' in img ? img.width : 0;
+      const ih = 'height' in img ? img.height : 0;
+      if (!iw || !ih) throw new Error('Empty image');
+      this.closePendingBeforeAction();
+      const prev = this.snapshot();
+      const cleanName = name.slice(0, 40) || 'Imported image';
+      const drawImported = (target: HTMLCanvasElement) => {
+        const ctx = target.getContext('2d')!;
+        const scale = Math.min(1, this.width / iw, this.height / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, (this.width - dw) / 2, (this.height - dh) / 2, dw, dh);
+      };
+      if (this.inLayerTimeline()) {
+        if (this.layerTracks.length >= MAX_LAYER_TRACKS) {
+          if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+          this.callbacks.onToast?.(`A layer timeline can hold up to ${MAX_LAYER_TRACKS} layers.`, 'info');
+          return;
+        }
+        const canvas = makeCanvas(this.width, this.height);
+        drawImported(canvas);
+        if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+        const activeIdx = this.layerTracks.findIndex((t) => t.id === this.activeTrackId);
+        const track: InternalLayerTrack = {
+          id: uid('trk'),
+          name: cleanName,
+          visible: true,
+          opacity: 1,
+          blendMode: 'source-over',
+          locked: false,
+          alphaLock: false,
+          clipping: false,
+          keyframes: [],
+        };
+        const col = clamp(this.activeColumn, 0, Math.max(0, this.layerFrameCount - 1));
+        if (col > 0) track.keyframes.push(this.makeTrackKeyframe(track, 0));
+        track.keyframes.push(this.makeTrackKeyframe(track, col, canvas));
+        this.syncWholeTrack(track);
+        this.layerTracks.splice(activeIdx + 1, 0, track);
+        this.activeTrackId = track.id;
+        this.selection = null;
+        this.ghostKey = '';
+        this.pushHistory('Import image', prev, this.layerBytes());
+        this.callbacks.onToast?.(`Added “${cleanName}” as a new layer.`, 'success');
+        return;
+      }
+      const frame = this.getActiveFrame();
+      const layer = this.createBlankLayer(cleanName);
+      drawImported(layer.canvas);
+      if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+      const idx = frame.layers.findIndex((l) => l.id === frame.activeLayerId);
+      frame.layers.splice(idx + 1, 0, layer);
+      frame.activeLayerId = layer.id;
+      this.selection = null;
+      this.ghostKey = '';
+      this.pushHistory('Import image', prev, this.layerBytes());
+      this.callbacks.onToast?.(`Added “${cleanName}” as a new layer.`, 'success');
+    } catch (err) {
+      console.error(err);
+      this.callbacks.onToast?.('That file could not be read as an image.', 'error');
+    }
+  }
+
+  /* ================================================================ */
+  /*  Text                                                            */
+  /* ================================================================ */
+
+  commitText(opts: TextOptions) {
+    if (!opts.text.trim()) return;
+    this.closePendingBeforeAction();
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) return;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const working = cloneCanvas(layer.canvas);
+    const ctx = working.getContext('2d')!;
+    ctx.save();
+    ctx.font = `${opts.italic ? 'italic ' : ''}${opts.bold ? '700' : '500'} ${opts.fontSize}px "${opts.fontFamily}", "Manrope Variable", sans-serif`;
+    ctx.textAlign = opts.align;
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    const lines = opts.text.split('\n');
+    const lineHeight = opts.fontSize * 1.22;
+    const startY = opts.y - ((lines.length - 1) * lineHeight) / 2;
+    lines.forEach((line, i) => {
+      const y = startY + i * lineHeight;
+      if (opts.outline) {
+        ctx.strokeStyle = colorToCss(this.secondary, 1);
+        ctx.lineWidth = Math.max(2, opts.fontSize * 0.07);
+        ctx.strokeText(line, opts.x, y);
+      }
+      ctx.fillStyle = colorToCss(opts.color, 1);
+      ctx.fillText(line, opts.x, y);
+    });
+    ctx.restore();
+    layer.canvas = working;
+    this.pushHistory('Add text', prev, 0);
+  }
+
+  /* ================================================================ */
+  /*  Projects: new / save / load / demo                              */
+  /* ================================================================ */
+
+  newProject(opts: NewProjectOptions) {
+    const startAnimate = opts.mode === 'animate';
+    this.mode = startAnimate ? 'animate' : 'illustrate';
+    this.initBlankDoc(opts.name, opts.width, opts.height, opts.background, false);
+    if (startAnimate) {
+      // Animation documents get their own blank timeline frame and layer stack.
+      this.initializeAnimationWorkspace(true, opts.background);
+      if (opts.timelineStyle === 'layers') {
+        // Start directly in the separated layer-keyframe timeline: the blank
+        // frame becomes the base row/keyframe; history stays empty.
+        this.enterLayerTimelineFromFrames();
+        this.resetHist('animate');
+      }
+    }
+    this.fitView();
+    this.timelapse.reset();
+    this.captureSeq = 0;
+    this.enqueueTimelapse('New canvas', null, 0);
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  async loadDemo() {
+    this.busyStart('Painting the demo artworkâ€¦');
+    try {
+      const demo = await buildDemoArtwork();
+      if (this.gesture) this.gesture = null;
+      this.width = demo.width;
+      this.height = demo.height;
+      this.title = demo.title;
+      this.fps = demo.fps;
+      this.playMode = demo.playMode;
+      this.onion = { ...demo.onion };
+      this.selection = null;
+      this.clipboard = null;
+      this.symmetry = false;
+      this.pendingInteraction = null;
+      this.stopPlaybackInternal();
+      this.layerCounter = 8;
+      this.frames = demo.frames.map((df) => {
+        const layers: InternalLayer[] = df.layers.map((dl) => ({
+          id: uid('ly'),
+          name: dl.name,
+          visible: dl.visible,
+          opacity: dl.opacity,
+          blendMode: dl.blendMode as BlendMode,
+          locked: dl.locked,
+          alphaLock: dl.alphaLock,
+          clipping: dl.clipping,
+          canvas: dl.canvas,
+        }));
+        const active = layers.find((l) => l.name === 'Sky Lanterns') ?? layers[layers.length - 1];
+        return { id: uid('fr'), layers, activeLayerId: active.id };
+      });
+      this.illustrationFrame = this.cloneFrameDeep(this.frames[0]);
+      this.animationInitialized = true;
+      this.activeFrameId = this.frames[0].id;
+      this.mode = 'animate';
+      this.timelineStyle = 'frames';
+      this.layerTracks = [];
+      this.layerFrameCount = 1;
+      this.activeTrackId = '';
+      this.activeColumn = 0;
+      this.resetHist('illustrate');
+      this.resetHist('animate');
+      this.captureSeq = demo.timelapse.length;
+      this.frameThumbCache.clear();
+      this.docVersion++;
+      this.ghostKey = '';
+      this.invalidateScratch();
+      this.viewInitialized = false;
+      this.fitView();
+      this.timelapse.reset();
+      this.timelapse.loadSeed(
+        demo.timelapse.map((blob, i) => ({
+          blob,
+          label: i === 0 ? 'Blank canvas' : 'Painting stage',
+          workspace: 'animate',
+          seq: i + 1,
+        })),
+      );
+      this.emitDoc();
+      this.callbacks.onView?.(this.getViewInfo());
+      this.requestRender();
+    } finally {
+      this.busyEnd();
+    }
+  }
+
+  /* ---------------- Serialization ---------------- */
+
+  private async frameToData(frame: InternalFrame): Promise<ProjectFrameData> {
+    const layers: ProjectLayerData[] = [];
+    let activeIndex = 0;
+    for (let i = 0; i < frame.layers.length; i++) {
+      const l = frame.layers[i];
+      if (l.id === frame.activeLayerId) activeIndex = i;
+      const blob = await canvasToBlob(l.canvas, 'image/png');
+      layers.push({
+        name: l.name,
+        visible: l.visible,
+        opacity: l.opacity,
+        blendMode: l.blendMode,
+        locked: l.locked,
+        alphaLock: l.alphaLock,
+        clipping: l.clipping,
+        png: await blobToDataUrl(blob),
+      });
+    }
+    return { layers, activeLayerIndex: activeIndex };
+  }
+
+  private async decodeFrameData(df: ProjectFrameData | undefined, w: number, h: number): Promise<InternalFrame> {
+    const layers: InternalLayer[] = [];
+    for (const dl of Array.isArray(df?.layers) ? df!.layers.slice(0, 64) : []) {
+      const canvas = makeCanvas(w, h);
+      if (dl.png) {
+        const blob = await dataUrlToBlob(dl.png);
+        const img = await decodeBlob(blob);
+        canvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
+        if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+      }
+      const rawOpacity = Number(dl.opacity);
+      layers.push({
+        id: uid('ly'),
+        name: String(dl.name || 'Layer').slice(0, 48),
+        visible: dl.visible !== false,
+        opacity: clamp(Number.isFinite(rawOpacity) ? rawOpacity : 1, 0, 1),
+        blendMode: (BLEND_MODES.some((b) => b.id === dl.blendMode) ? dl.blendMode : 'source-over') as BlendMode,
+        locked: !!dl.locked,
+        alphaLock: !!dl.alphaLock,
+        clipping: !!dl.clipping,
+        canvas,
+      });
+    }
+    if (!layers.length) {
+      layers.push({
+        id: uid('ly'),
+        name: 'Layer 1',
+        visible: true,
+        opacity: 1,
+        blendMode: 'source-over',
+        locked: false,
+        alphaLock: false,
+        clipping: false,
+        canvas: makeCanvas(w, h),
+      });
+    }
+    const ai = clamp(Math.round(Number(df?.activeLayerIndex) || 0), 0, layers.length - 1);
+    return { id: uid('fr'), layers, activeLayerId: layers[ai].id };
+  }
+
+  /** Serialize the separated layer-keyframe timeline: every keyframe owns its drawing PNG. */
+  private async serializeLayerTimelineData(
+    tick: () => void,
+  ): Promise<ProjectLayerTimelineData> {
+    const tracks: ProjectLayerTrackData[] = [];
+    for (const t of this.layerTracks) {
+      const keyframes: ProjectTrackKeyframeData[] = [];
+      for (const k of t.keyframes.slice().sort((a, b) => a.frame - b.frame)) {
+        const blob = await canvasToBlob(k.layer.canvas, 'image/png');
+        keyframes.push({ frame: k.frame, png: await blobToDataUrl(blob) });
+        tick();
+      }
+      tracks.push({
+        name: t.name,
+        visible: t.visible,
+        opacity: t.opacity,
+        blendMode: t.blendMode,
+        locked: t.locked,
+        alphaLock: t.alphaLock,
+        clipping: t.clipping,
+        keyframes,
+      });
+    }
+    const frameCount = clamp(this.layerFrameCount, 1, MAX_LAYER_FRAMES);
+    return {
+      frameCount,
+      activeColumn: clamp(this.activeColumn, 0, Math.max(0, frameCount - 1)),
+      activeTrackIndex: Math.max(
+        0,
+        this.layerTracks.findIndex((t) => t.id === this.activeTrackId),
+      ),
+      tracks,
+    };
+  }
+
+  /** Build a portable project manifest. No busy indicator, so autosave can call it silently. */
+  async serializeProject(onProgress?: (done: number, total: number) => void): Promise<ProjectFileData> {
+    const layerTimelineMode = this.animationInitialized && this.timelineStyle === 'layers';
+    const animFrames = this.animationInitialized && !layerTimelineMode ? this.frames : [];
+    const keyframeCount = layerTimelineMode ? this.layerTracks.reduce((sum, t) => sum + t.keyframes.length, 0) : 0;
+    const layerCount =
+      (this.illustrationFrame?.layers.length ?? 0) +
+      animFrames.reduce((sum, f) => sum + f.layers.length, 0) +
+      keyframeCount;
+    const total = Math.max(1, layerCount + this.timelapse.frames.length);
+    let done = 0;
+    const tick = () => onProgress?.(++done, total);
+
+    const illustration = await this.frameToData(this.illustrationFrame!);
+    tick();
+    const frames: ProjectFrameData[] = [];
+    let layerTimeline: ProjectLayerTimelineData | undefined;
+    if (layerTimelineMode) {
+      // Layer-keyframe documents store each keyframe once in layerTimeline.
+      // The frame list stays empty so keyframes are not duplicated as frames.
+      layerTimeline = await this.serializeLayerTimelineData(tick);
+    } else {
+      for (const f of animFrames) {
+        for (let i = 0; i < f.layers.length; i++) tick();
+        frames.push(await this.frameToData(f));
+      }
+    }
+    const tlFrames = [];
+    for (const f of this.timelapse.frames) {
+      tlFrames.push({
+        webp: await blobToDataUrl(f.blob),
+        label: f.label,
+        workspace: f.workspace,
+        seq: f.seq,
+      });
+      tick();
+    }
+    return {
+      format: 'the-free-2d-app',
+      version: 2,
+      title: this.title,
+      width: this.width,
+      height: this.height,
+      fps: this.fps,
+      playMode: this.playMode,
+      onion: { ...this.onion },
+      mode: this.mode,
+      animationInitialized: this.animationInitialized,
+      activeFrameIndex: layerTimelineMode
+        ? layerTimeline!.activeColumn
+        : this.animationInitialized
+          ? this.getActiveFrameIndex()
+          : 0,
+      timelineStyle: layerTimelineMode ? 'layers' : 'frames',
+      illustration,
+      frames,
+      ...(layerTimeline ? { layerTimeline } : {}),
+      timelapse: { fps: TL_FPS, frames: tlFrames },
+    };
+  }
+
+  async saveProject(): Promise<Blob> {
+    this.busyStart('Packing projectâ€¦');
+    try {
+      const manifest = await this.serializeProject((done, total) => this.busyProgress(done / total));
+      return new Blob([JSON.stringify(manifest)], { type: 'application/json' });
+    } finally {
+      this.busyEnd();
+    }
+  }
+
+  async saveProjectAndDownload() {
+    try {
+      const blob = await this.saveProject();
+      downloadBlob(blob, `${safeFilename(this.title)}.f2d`);
+      this.callbacks.onToast?.(`Project downloaded as ${safeFilename(this.title)}.f2d`, 'success');
+    } catch (err) {
+      console.error(err);
+      this.callbacks.onToast?.('Could not save the project.', 'error');
+    }
+  }
+
+  /** Decode and load a project manifest (v2, or legacy v1) into the studio. Throws on corrupt data. */
+  async loadProjectData(input: unknown): Promise<void> {
+    this.busyStart('Opening artworkâ€¦');
+    try {
+      const anyData = input as (ProjectFileData | LegacyProjectFileData | null) & Record<string, unknown>;
+      if (!anyData || anyData.format !== 'the-free-2d-app' || (anyData.version !== 2 && anyData.version !== 1)) {
+        throw new Error('Not a valid The Free 2D App project');
+      }
+      const isV2 = anyData.version === 2;
+      const v2 = anyData as unknown as ProjectFileData;
+      const v1 = anyData as unknown as LegacyProjectFileData;
+      const w = clamp(Math.round(Number(anyData.width) || 0), 16, 4096);
+      const h = clamp(Math.round(Number(anyData.height) || 0), 16, 4096);
+      if (!Number.isFinite(w) || !Number.isFinite(h) || w < 16 || h < 16) throw new Error('Invalid canvas size');
+
+      let illustrationData: ProjectFrameData;
+      let frameDataList: ProjectFrameData[] = [];
+      let layerTlRaw: ProjectLayerTimelineData | undefined;
+      let animInit = false;
+      let mode: StudioMode = 'illustrate';
+      if (isV2) {
+        illustrationData = v2.illustration;
+        frameDataList = Array.isArray(v2.frames) ? v2.frames.slice(0, 240) : [];
+        const rawLT = (v2 as unknown as { layerTimeline?: unknown }).layerTimeline as ProjectLayerTimelineData | undefined;
+        if (rawLT && typeof rawLT === 'object' && Array.isArray(rawLT.tracks) && rawLT.tracks.length > 0) {
+          layerTlRaw = rawLT;
+        }
+        const hasLayerTl = !!layerTlRaw;
+        animInit = !!v2.animationInitialized && (hasLayerTl || frameDataList.length > 0);
+        mode = v2.mode === 'animate' && animInit ? 'animate' : 'illustrate';
+        if (!illustrationData || !Array.isArray(illustrationData.layers)) throw new Error('Missing illustration layers');
+      } else {
+        frameDataList = Array.isArray(v1.frames) ? v1.frames.slice(0, 240) : [];
+        if (!frameDataList.length) throw new Error('Project has no frames');
+        illustrationData = frameDataList[0];
+        animInit = frameDataList.length > 1;
+        mode = animInit ? 'animate' : 'illustrate';
+      }
+      const useLayerTL = isV2 && animInit && !!layerTlRaw;
+      const rawTrackList = useLayerTL && layerTlRaw ? layerTlRaw.tracks.slice(0, MAX_LAYER_TRACKS) : [];
+      const rawKeyframeCount = rawTrackList.reduce(
+        (sum, t) => sum + (Array.isArray(t?.keyframes) ? Math.min(t.keyframes.length, MAX_TRACK_KEYFRAMES) : 0),
+        0,
+      );
+      const layerCount =
+        (Array.isArray(illustrationData.layers) ? illustrationData.layers.length : 0) +
+        frameDataList.reduce((sum, f) => sum + (Array.isArray(f?.layers) ? f.layers.length : 0), 0) +
+        rawKeyframeCount;
+      const tlRaw = anyData.timelapse && Array.isArray((anyData.timelapse as { frames?: unknown[] }).frames)
+        ? ((anyData.timelapse as { frames: unknown[] }).frames as unknown[])
+        : [];
+      let step = 0;
+      const totalSteps = Math.max(1, layerCount + frameDataList.length + rawKeyframeCount + tlRaw.length + 3);
+      const tick = () => this.busyProgress(++step / totalSteps);
+
+      // Decode everything before touching the live engine state.
+      const illustrationFrame = await this.decodeFrameData(illustrationData, w, h);
+      tick();
+      const decodedFrames: InternalFrame[] = [];
+      if (animInit && !useLayerTL) {
+        for (const df of frameDataList) {
+          decodedFrames.push(await this.decodeFrameData(df, w, h));
+          tick();
+        }
+      }
+
+      // Layer-keyframe timeline: decode every keyframe drawing PNG. Any damaged
+      // PNG throws here so the gallery can recover the artwork from the journal.
+      const decodedTracks: InternalLayerTrack[] = [];
+      let decodedFrameCount = 1;
+      let decodedActiveColumn = 0;
+      let decodedActiveTrackIndex = 0;
+      if (useLayerTL && layerTlRaw) {
+        decodedFrameCount = clamp(Math.round(Number(layerTlRaw.frameCount) || 1), 1, MAX_LAYER_FRAMES);
+        decodedActiveColumn = Math.max(0, Math.round(Number(layerTlRaw.activeColumn) || 0));
+        decodedActiveTrackIndex = Math.max(0, Math.round(Number(layerTlRaw.activeTrackIndex) || 0));
+        for (const td of rawTrackList) {
+          if (!td || typeof td !== 'object') continue;
+          const trackId = uid('trk');
+          const cleanName = String((td as ProjectLayerTrackData).name || 'Layer').trim().slice(0, 48) || 'Layer';
+          const rawOpacity = Number(td.opacity);
+          const track: InternalLayerTrack = {
+            id: trackId,
+            name: cleanName,
+            visible: td.visible !== false,
+            opacity: clamp(Number.isFinite(rawOpacity) ? rawOpacity : 1, 0, 1),
+            blendMode: (BLEND_MODES.some((b) => b.id === td.blendMode) ? td.blendMode : 'source-over') as BlendMode,
+            locked: !!td.locked,
+            alphaLock: !!td.alphaLock,
+            clipping: !!td.clipping,
+            keyframes: [],
+          };
+          const kfs = Array.isArray(td.keyframes) ? td.keyframes.slice(0, MAX_TRACK_KEYFRAMES) : [];
+          const usedFrames = new Set<number>();
+          for (const kd of kfs) {
+            if (!kd || typeof kd.png !== 'string' || !kd.png) throw new Error('Invalid keyframe data');
+            let frame = Math.round(Number(kd.frame));
+            if (!Number.isFinite(frame)) frame = 0;
+            frame = clamp(frame, 0, MAX_LAYER_FRAMES - 1);
+            if (usedFrames.has(frame)) continue;
+            const blob = await dataUrlToBlob(kd.png);
+            const img = await decodeBlob(blob);
+            const canvas = makeCanvas(w, h);
+            canvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
+            if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+            usedFrames.add(frame);
+            const layer: InternalLayer = {
+              id: trackId,
+              name: cleanName,
+              visible: track.visible,
+              opacity: track.opacity,
+              blendMode: track.blendMode,
+              locked: track.locked,
+              alphaLock: track.alphaLock,
+              clipping: track.clipping,
+              canvas,
+            };
+            track.keyframes.push({ id: uid('kf'), frame, layer });
+            decodedFrameCount = Math.max(decodedFrameCount, frame + 1);
+            tick();
+          }
+          track.keyframes.sort((a, b) => a.frame - b.frame);
+          if (!track.keyframes.some((k) => k.frame === 0)) {
+            track.keyframes.unshift(this.makeTrackKeyframe(track, 0));
+          }
+          this.syncWholeTrack(track);
+          decodedTracks.push(track);
+        }
+        if (!decodedTracks.length) throw new Error('Missing layer timeline tracks');
+        decodedFrameCount = clamp(decodedFrameCount, 1, MAX_LAYER_FRAMES);
+        decodedActiveColumn = clamp(decodedActiveColumn, 0, Math.max(0, decodedFrameCount - 1));
+      }
+      const tlSeeds: TLSeedFrame[] = [];
+      let seedIndex = 0;
+      for (const item of tlRaw.slice(-TL_MAX_FRAMES)) {
+        seedIndex++;
+        const url = typeof item === 'string' ? item : typeof (item as { webp?: unknown })?.webp === 'string' ? (item as { webp: string }).webp : '';
+        if (!url) continue;
+        try {
+          const blob = await dataUrlToBlob(url);
+          if (blob.size === 0) continue;
+          // Validate that the frame is decodable; skip corrupt frames individually.
+          const img = await decodeBlob(blob);
+          const dims = 'width' in img ? [img.width, img.height] : [0, 0];
+          if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+          if (!dims[0] || !dims[1]) continue;
+          const obj = typeof item === 'object' && item ? (item as { label?: string; workspace?: string; seq?: number }) : {};
+          tlSeeds.push({
+            blob,
+            label: obj.label,
+            workspace: obj.workspace,
+            seq: typeof obj.seq === 'number' ? obj.seq : seedIndex,
+          });
+        } catch (err) {
+          console.warn('[project] skipped undecodable timelapse frame', err);
+        }
+        tick();
+      }
+      tlSeeds.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+
+      // Apply atomically to the engine.
+      if (this.gesture) this.gesture = null;
+      this.width = w;
+      this.height = h;
+      this.title = String(anyData.title || 'Untitled').slice(0, 80) || 'Untitled';
+      this.fps = clamp(Math.round(Number(anyData.fps) || 12), 1, 30);
+      this.playMode = anyData.playMode === 'pingpong' || anyData.playMode === 'once' ? anyData.playMode : 'loop';
+      this.onion = { ...DEFAULT_ONION, ...(anyData.onion || {}) };
+      this.illustrationFrame = illustrationFrame;
+      this.frames = animInit && !useLayerTL ? decodedFrames : [];
+      this.animationInitialized = animInit;
+      this.timelineStyle = useLayerTL ? 'layers' : 'frames';
+      this.layerTracks = useLayerTL ? decodedTracks : [];
+      this.layerFrameCount = useLayerTL ? decodedFrameCount : 1;
+      this.activeTrackId = useLayerTL
+        ? (decodedTracks[clamp(decodedActiveTrackIndex, 0, decodedTracks.length - 1)]?.id ?? '')
+        : '';
+      this.activeColumn = useLayerTL ? decodedActiveColumn : 0;
+      this.activeFrameId =
+        animInit && !useLayerTL
+          ? this.frames[clamp(Math.round(Number(anyData.activeFrameIndex) || 0), 0, this.frames.length - 1)].id
+          : '';
+      this.mode = mode;
+      this.selection = null;
+      this.clipboard = null;
+      this.symmetry = false;
+      this.pendingInteraction = null;
+      this.stopPlaybackInternal();
+      this.resetHist('illustrate');
+      this.resetHist('animate');
+      this.frameThumbCache.clear();
+      this.docVersion++;
+      this.ghostKey = '';
+      this.invalidateScratch();
+      this.viewInitialized = false;
+      this.fitView();
+      const maxSeed = tlSeeds.reduce((m, f) => Math.max(m, f.seq ?? 0), 0);
+      this.captureSeq = tlSeeds.length ? maxSeed : 0;
+      this.timelapse.reset();
+      if (tlSeeds.length) {
+        this.timelapse.loadSeed(tlSeeds);
+      } else {
+        this.captureSeq = 0;
+        this.enqueueTimelapse('Opened artwork', null, 0);
+      }
+      this.emitDoc();
+      this.callbacks.onView?.(this.getViewInfo());
+      this.requestRender();
+    } finally {
+      this.busyEnd();
+    }
+  }
+
+  async loadProjectFile(file: File) {
+    try {
+      let data: unknown;
+      try {
+        data = JSON.parse(await file.text());
+      } catch {
+        throw new Error('Not a valid project file');
+      }
+      await this.loadProjectData(data);
+      this.callbacks.onToast?.(`Opened â€œ${this.title}â€.`, 'success');
+    } catch (err) {
+      console.error(err);
+      this.callbacks.onToast?.(
+        `Could not open that project: ${err instanceof Error ? err.message : 'invalid file'}`,
+        'error',
+      );
+    }
+  }
+
+  getGalleryThumbnail(): string {
+    const c = makeCanvas(480, 300);
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, 480, 300);
+    const tmp = makeCanvas(this.width, this.height);
+    this.renderFrameTo(this.getActiveFrame(), tmp.getContext('2d')!);
+    const s = Math.min(456 / this.width, 276 / this.height);
+    const dw = this.width * s;
+    const dh = this.height * s;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(tmp, (480 - dw) / 2, (300 - dh) / 2, dw, dh);
+    return c.toDataURL('image/jpeg', 0.86);
+  }
+
+  /* ================================================================ */
+  /*  Busy indicator & export                                         */
+  /* ================================================================ */
+
+  private busyStart(label: string) {
+    this.busyDepth++;
+    this.busyCancelFlag = false;
+    this.busyLabel = label;
+    this.callbacks.onBusy?.({ label, progress: 0 });
+  }
+
+  private busyProgress(fraction: number, stage?: string) {
+    if (stage) this.busyLabel = stage;
+    this.callbacks.onBusy?.({ label: this.busyLabel, progress: clamp(fraction, 0, 1) });
+  }
+
+  private busyEnd() {
+    this.busyDepth = Math.max(0, this.busyDepth - 1);
+    if (this.busyDepth === 0) this.callbacks.onBusy?.(null);
+  }
+
+  cancelBusy() {
+    this.busyCancelFlag = true;
+  }
+
+  /** Update the busy label while keeping progress. */
+  private setBusyStage(label: string, progress: number) {
+    this.busyLabel = label;
+    this.callbacks.onBusy?.({ label, progress: clamp(progress, 0, 1) });
+  }
+
+  async exportStill(type: 'png' | 'jpeg') {
+    const frame = this.getActiveFrame();
+    const c = makeCanvas(this.width, this.height);
+    const ctx = c.getContext('2d')!;
+    this.renderFrameTo(frame, ctx, { background: type === 'jpeg' ? '#ffffff' : undefined });
+    const blob = await canvasToBlob(c, type === 'png' ? 'image/png' : 'image/jpeg', 0.93);
+    downloadBlob(blob, `${safeFilename(this.title)}${type === 'png' ? '' : '-jpeg'}.${type === 'png' ? 'png' : 'jpg'}`);
+    this.callbacks.onToast?.(
+      type === 'png' ? 'Transparent PNG exported.' : 'JPEG exported (white background).',
+      'success',
+    );
+  }
+
+  async exportAnimationVideo() {
+    const seq = this.getExportSequence();
+    if (seq.length < 2) {
+      this.callbacks.onToast?.('Add a second frame in Animate mode to export an animation.', 'info');
+      return;
+    }
+    const fps = clamp(this.fps, 1, 30);
+    const { width, height } = evenSize(Math.min(this.width, 2560), Math.min(this.height, 2560));
+    this.busyStart('Preparing animationâ€¦');
+    try {
+      const result = await exportVideo({
+        width,
+        height,
+        fps,
+        totalFrames: seq.length,
+        onProgress: (f, stage) => this.setBusyStage(stage ?? 'Encoding animation', f),
+        isCancelled: () => this.busyCancelFlag,
+        renderFrame: (index, ctx) => {
+          const frame = this.getFrameForExport(seq[index]);
+          ctx.save();
+          ctx.scale(width / this.width, height / this.height);
+          this.renderFrameTo(frame, ctx, { background: '#ffffff' });
+          ctx.restore();
+        },
+      });
+      downloadBlob(result.blob, `${safeFilename(this.title)}-animation.${result.extension}`);
+      this.callbacks.onToast?.(
+        `Animation exported as ${result.extension.toUpperCase()} ${result.method === 'webcodecs' ? '(fast H.264)' : '(browser recorder)'}.`,
+        'success',
+      );
+    } catch (err) {
+      if (String(err).includes('cancelled')) this.callbacks.onToast?.('Export cancelled.', 'info');
+      else {
+        console.error(err);
+        this.callbacks.onToast?.('Animation export failed in this browser. Try GIF export instead.', 'error');
+      }
+    } finally {
+      this.busyEnd();
+    }
+  }
+
+  async exportAnimationGif() {
+    const seq = this.getExportSequence();
+    if (seq.length < 2) {
+      this.callbacks.onToast?.('Add a second frame in Animate mode to export an animation.', 'info');
+      return;
+    }
+    const { width, height } = fitSize(this.width, this.height, 720);
+    const delay = Math.round(1000 / clamp(this.fps, 1, 30));
+    this.busyStart('Encoding GIFâ€¦');
+    try {
+      const blob = await exportGif({
+        width,
+        height,
+        totalFrames: seq.length,
+        delayMs: Math.max(20, delay),
+        onProgress: (f, stage) => this.setBusyStage(stage ?? 'Encoding GIF', f),
+        isCancelled: () => this.busyCancelFlag,
+        renderFrame: (index, ctx) => {
+          const frame = this.getFrameForExport(seq[index]);
+          ctx.save();
+          ctx.scale(width / this.width, height / this.height);
+          this.renderFrameTo(frame, ctx, { background: '#ffffff' });
+          ctx.restore();
+        },
+      });
+      downloadBlob(blob, `${safeFilename(this.title)}-animation.gif`);
+      this.callbacks.onToast?.('Animated GIF exported.', 'success');
+    } catch (err) {
+      if (String(err).includes('cancelled')) this.callbacks.onToast?.('Export cancelled.', 'info');
+      else {
+        console.error(err);
+        this.callbacks.onToast?.('GIF export failed.', 'error');
+      }
+    } finally {
+      this.busyEnd();
+    }
+  }
+
+  getTimelapseFrames(): TLFrame[] {
+    return this.timelapse.frames;
+  }
+
+  /** Render the current state onto a private snapshot canvas for the timelapse journal. */
+  private createTimelapseCanvas(): HTMLCanvasElement {
+    const comp = this.ensureComp();
+    this.renderFrameTo(this.getActiveFrame(), comp.getContext('2d')!);
+    const { width, height } = fitSize(this.width, this.height, TL_MAX_SIDE);
+    const c = makeCanvas(width, height);
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(comp, 0, 0, this.width, this.height, 0, 0, width, height);
+    return c;
+  }
+
+  private enqueueTimelapse(label: string, token: string | null, seq: number) {
+    const canvas = this.createTimelapseCanvas();
+    this.timelapse.enqueue({ token, seq, workspace: this.mode, label, canvas });
+  }
+
+  private async encodeTimelapseCanvas(canvas: HTMLCanvasElement): Promise<Blob> {
+    try {
+      return await canvasToBlob(canvas, 'image/webp', 0.82);
+    } catch {
+      return await canvasToBlob(canvas, 'image/png');
+    }
+  }
+
+  private makeSequentialTimelapseRenderer(outW: number, outH: number) {
+    let lastIdx = -1;
+    let lastBitmap: ImageBitmap | HTMLImageElement | null = null;
+    return async (index: number, ctx: CanvasRenderingContext2D) => {
+      const frames = this.timelapse.frames;
+      if (!frames.length) return;
+      const srcIdx = clamp(index, 0, frames.length - 1);
+      if (srcIdx !== lastIdx) {
+        if (lastBitmap && 'close' in lastBitmap && typeof (lastBitmap as ImageBitmap).close === 'function') {
+          try {
+            (lastBitmap as ImageBitmap).close();
+          } catch {
+            /* ignore */
+          }
+        }
+        lastBitmap = await decodeBlob(frames[srcIdx].blob);
+        lastIdx = srcIdx;
+      }
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, outW, outH);
+      if (lastBitmap) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(lastBitmap, 0, 0, outW, outH);
+      }
+      ctx.restore();
+    };
+  }
+
+  async exportTimelapseVideo() {
+    const count = this.timelapse.frames.length;
+    if (count < 2) {
+      this.callbacks.onToast?.('Make a few strokes first â€” the timelapse needs at least two captures.', 'info');
+      return;
+    }
+    const base = fitSize(this.width, this.height, TL_MAX_SIDE);
+    const { width, height } = evenSize(base.width, base.height);
+    const hold = 2; // two 20fps output frames per capture = 10 captures per second
+    const fps = TL_FPS * hold;
+    const render = this.makeSequentialTimelapseRenderer(width, height);
+    this.busyStart('Preparing timelapseâ€¦');
+    try {
+      const result = await exportVideo({
+        width,
+        height,
+        fps,
+        totalFrames: count * hold,
+        onProgress: (f, stage) => this.setBusyStage(stage ?? 'Encoding timelapse', f),
+        isCancelled: () => this.busyCancelFlag,
+        renderFrame: async (index, ctx) => {
+          await render(Math.floor(index / hold), ctx);
+        },
+      });
+      downloadBlob(result.blob, `${safeFilename(this.title)}-timelapse.${result.extension}`);
+      this.callbacks.onToast?.(
+        `Timelapse exported as ${result.extension.toUpperCase()} ${result.method === 'webcodecs' ? '(fast H.264)' : '(browser recorder)'}.`,
+        'success',
+      );
+    } catch (err) {
+      if (String(err).includes('cancelled')) this.callbacks.onToast?.('Export cancelled.', 'info');
+      else {
+        console.error(err);
+        this.callbacks.onToast?.('Timelapse video export failed. Try the GIF export instead.', 'error');
+      }
+    } finally {
+      this.busyEnd();
+    }
+  }
+
+  async exportTimelapseGif() {
+    const count = this.timelapse.frames.length;
+    if (count < 2) {
+      this.callbacks.onToast?.('Make a few strokes first â€” the timelapse needs at least two captures.', 'info');
+      return;
+    }
+    const { width, height } = fitSize(this.width, this.height, 640);
+    const render = this.makeSequentialTimelapseRenderer(width, height);
+    this.busyStart('Encoding timelapse GIFâ€¦');
+    try {
+      const blob = await exportGif({
+        width,
+        height,
+        totalFrames: count,
+        delayMs: Math.round(1000 / TL_FPS),
+        onProgress: (f, stage) => this.setBusyStage(stage ?? 'Encoding timelapse GIF', f),
+        isCancelled: () => this.busyCancelFlag,
+        renderFrame: (index, ctx) => render(index, ctx),
+      });
+      downloadBlob(blob, `${safeFilename(this.title)}-timelapse.gif`);
+      this.callbacks.onToast?.('Timelapse GIF exported.', 'success');
+    } catch (err) {
+      if (String(err).includes('cancelled')) this.callbacks.onToast?.('Export cancelled.', 'info');
+      else {
+        console.error(err);
+        this.callbacks.onToast?.('Timelapse GIF export failed.', 'error');
+      }
+    } finally {
+      this.busyEnd();
+    }
+  }
+}
+
+export type { TLFrame };
+export { TL_MEMORY_BUDGET };
+export type { BrushSettings, EraserSettings, SmudgeSettings, BucketSettings, GradientSettings, ShapeSettings, EyedropperSettings };

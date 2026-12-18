@@ -1,0 +1,32 @@
+{
+  "name": "the-free-2d-app",
+  "private": true,
+  "version": "2.1.0",
+  "type": "module",
+  "description": "The Free 2D App — a local-first illustration, animation and timelapse studio for the web.",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "typecheck": "tsc --noEmit",
+    "deploy": "npm run build && gh-pages -d dist -b gh-pages --dotfiles"
+  },
+  "dependencies": {
+    "@fontsource-variable/manrope": "^5.2.8",
+    "@fontsource-variable/space-grotesk": "^5.2.10",
+    "gifenc": "^1.0.3",
+    "lucide-react": "^1.94.0",
+    "mp4-muxer": "^5.2.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.2",
+    "@types/react-dom": "^19.2.2",
+    "@vitejs/plugin-react": "^6.3.1",
+    "gh-pages": "^6.3.0",
+    "typescript": "~5.9.3",
+    "vite": "^8.4.4"
+  }
+}
