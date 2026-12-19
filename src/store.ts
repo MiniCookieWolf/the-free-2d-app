@@ -8,9 +8,12 @@ import type {
   EraserSettings,
   EyedropperSettings,
   GradientSettings,
+  HoldPickIndicator,
+  LiquifySettings,
   NewProjectOptions,
   PlaybackState,
   SelectionMode,
+  SelectionTransformMode,
   ShapeSettings,
   SmudgeSettings,
   SymmetryMode,
@@ -18,7 +21,7 @@ import type {
   TouchGestureSettings,
   ViewInfo,
 } from './engine/types';
-import { DEFAULT_SHAPE_SETTINGS, DEFAULT_TOUCH_SETTINGS } from './engine/types';
+import { DEFAULT_LIQUIFY_SETTINGS, DEFAULT_SHAPE_SETTINGS, DEFAULT_TOUCH_SETTINGS } from './engine/types';
 import type { BusyState, StudioMode, ToastTone, ToolId } from './engine/StudioEngine';
 import { brushFromPreset } from './engine/brushes';
 import type { GalleryArtworkRecord } from './gallery';
@@ -56,6 +59,7 @@ export interface StudioState {
   eraser: EraserSettings;
   smudge: SmudgeSettings;
   blur: BlurSettings;
+  liquify: LiquifySettings;
   touchSettings: TouchGestureSettings;
   bucket: BucketSettings;
   gradient: GradientSettings;
@@ -65,11 +69,14 @@ export interface StudioState {
   secondary: ColorValue;
   recentColors: ColorValue[];
   selectMode: SelectionMode;
+  transformMode: SelectionTransformMode;
   symmetry: boolean;
   symmetryMode: SymmetryMode;
   symmetryCount: number;
   /** Live colour carried by a wet mixing brush during a stroke (null otherwise). */
   mixColor: ColorValue | null;
+  /** Cursor indicator for the hold-to-pick Quick Eyedropper (charging progress / picked flash). */
+  holdPick: HoldPickIndicator | null;
 
   doc: DocInfo | null;
   view: ViewInfo;
@@ -90,7 +97,9 @@ export interface StudioState {
   setEraser: (patch: Partial<EraserSettings>) => void;
   setSmudge: (patch: Partial<SmudgeSettings>) => void;
   setBlur: (patch: Partial<BlurSettings>) => void;
+  setLiquify: (patch: Partial<LiquifySettings>) => void;
   setSelectMode: (mode: SelectionMode) => void;
+  setTransformMode: (mode: SelectionTransformMode) => void;
   setTouchSettings: (patch: Partial<TouchGestureSettings>) => void;
   resetTouchSettings: () => void;
   setBucket: (patch: Partial<BucketSettings>) => void;
@@ -113,12 +122,12 @@ export interface StudioState {
 
 let toastSeq = 0;
 
-const TOUCH_SETTINGS_KEY = 'free2d-touch-settings-v1';
+const TOUCH_SETTINGS_KEY = 'free2d-touch-settings-v2';
 
 function clampDelay(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return DEFAULT_TOUCH_SETTINGS.quickEyedropperDelay;
-  return Math.max(0.1, Math.min(2, Math.round(n * 10) / 10));
+  return Math.max(0.1, Math.min(2, Math.round(n * 20) / 20));
 }
 
 function loadTouchSettings(): TouchGestureSettings {
@@ -171,6 +180,7 @@ export const useStudio = create<StudioState>((set, get) => ({
   },
   smudge: { size: 42, strength: 0.65 },
   blur: { size: 46, strength: 0.65 },
+  liquify: { ...DEFAULT_LIQUIFY_SETTINGS },
   touchSettings: loadTouchSettings(),
   bucket: { tolerance: 18, contiguous: true },
   gradient: { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 },
@@ -180,10 +190,12 @@ export const useStudio = create<StudioState>((set, get) => ({
   secondary: { r: 255, g: 107, b: 74, a: 1 },
   recentColors: [],
   selectMode: 'rect',
+  transformMode: 'free',
   symmetry: false,
   symmetryMode: 'off',
   symmetryCount: 6,
   mixColor: null,
+  holdPick: null,
 
   doc: null,
   view: { zoom: 1, panX: 0, panY: 0, rotation: 0 },
@@ -204,7 +216,9 @@ export const useStudio = create<StudioState>((set, get) => ({
   setEraser: (patch) => set((s) => ({ eraser: { ...s.eraser, ...patch } })),
   setSmudge: (patch) => set((s) => ({ smudge: { ...s.smudge, ...patch } })),
   setBlur: (patch) => set((s) => ({ blur: { ...s.blur, ...patch } })),
+  setLiquify: (patch) => set((s) => ({ liquify: { ...s.liquify, ...patch } })),
   setSelectMode: (selectMode) => set({ selectMode }),
+  setTransformMode: (transformMode) => set({ transformMode }),
   setTouchSettings: (patch) =>
     set((s) => {
       const next: TouchGestureSettings = {

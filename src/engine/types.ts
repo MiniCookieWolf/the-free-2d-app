@@ -41,6 +41,8 @@ export type ToolId =
   | 'brush'
   | 'eraser'
   | 'smudge'
+  | 'blur'
+  | 'liquify'
   | 'bucket'
   | 'gradient'
   | 'shape'
@@ -148,8 +150,37 @@ export interface BlurSettings {
   strength: number;
 }
 
+/** Liquify tool warp modes. */
+export type LiquifyMode = 'push' | 'twirl' | 'pinch' | 'bloat';
+
+/** Liquify brush controls: warp mode, brush diameter in document pixels and warp strength (0.05 – 1). */
+export interface LiquifySettings {
+  mode: LiquifyMode;
+  size: number;
+  strength: number;
+}
+
+export const DEFAULT_LIQUIFY_SETTINGS: LiquifySettings = {
+  mode: 'push',
+  size: 110,
+  strength: 0.6,
+};
+
 /** Shape used by the Select tool. */
 export type SelectionMode = 'rect' | 'lasso';
+/** Select tool handle mode: free scale/rotate, or per-corner perspective. */
+export type SelectionTransformMode = 'free' | 'perspective';
+
+/** Cursor indicator shown while Quick Eyedropper charges and right after it picks a color. */
+export interface HoldPickIndicator {
+  phase: 'charging' | 'picked';
+  clientX: number;
+  clientY: number;
+  /** Charging duration or picked-flash duration in milliseconds. */
+  durationMs: number;
+  color?: ColorValue;
+  key: number;
+}
 
 /** Ruler symmetry presets. */
 export type SymmetryMode = 'off' | 'x' | 'y' | 'quad' | 'radial';
@@ -307,6 +338,8 @@ export interface TrackKeyframeInfo {
   id: string;
   /** Zero-based frame column. */
   frame: number;
+  /** How many frame columns this keyframe stays on screen (holds) before the next keyframe or the timeline end. */
+  duration: number;
 }
 
 /** One layer row in the layer-keyframe timeline, as seen by the UI (top -> bottom). */
@@ -345,9 +378,9 @@ export interface TouchGestureSettings {
   threeFingerRedo: boolean;
   /** Allow two-finger rotation of the canvas view. Two-finger pan/pinch stay enabled. */
   twoFingerRotate: boolean;
-  /** Hold a finger on the canvas with the Brush tool to pick a color (Quick Eyedropper). */
+  /** Hold still on the canvas with a painting tool (touch, pen or mouse) to pick a color (Quick Eyedropper). */
   quickEyedropper: boolean;
-  /** Seconds to hold before Quick Eyedropper activates (0.1 – 2.0). */
+  /** Seconds to hold before Quick Eyedropper activates (0.1 – 2.0; default 0.6). */
   quickEyedropperDelay: number;
   /** Ignore finger touches while a stylus/pen is drawing. */
   palmRejection: boolean;
@@ -358,7 +391,7 @@ export const DEFAULT_TOUCH_SETTINGS: TouchGestureSettings = {
   threeFingerRedo: true,
   twoFingerRotate: true,
   quickEyedropper: true,
-  quickEyedropperDelay: 0.5,
+  quickEyedropperDelay: 0.6,
   palmRejection: true,
 };
 
@@ -548,6 +581,14 @@ export interface LegacyProjectFileData {
   timelapse: { fps: number; frames: string[] };
 }
 
+export interface TextBackgroundOptions {
+  color: ColorValue;
+  /** 0 = transparent, 1 = solid. */
+  opacity: number;
+  marginX: number;
+  marginY: number;
+}
+
 export interface TextOptions {
   x: number;
   y: number;
@@ -558,7 +599,19 @@ export interface TextOptions {
   italic: boolean;
   color: ColorValue;
   align: CanvasTextAlign;
+  /** Outline/stroke toggle (kept as `outline` for project and shortcut compatibility). */
   outline: boolean;
+  strokeColor?: ColorValue;
+  /** Outer outline thickness in document pixels (0/undefined = automatic). */
+  strokeWidth?: number;
+  /** Stack characters top-to-bottom in right-to-left columns. */
+  vertical?: boolean;
+  /** Extra spacing between characters in pixels. */
+  letterSpacing?: number;
+  /** Line height multiplier (1 = default). */
+  lineSpacing?: number;
+  /** Optional rectangular plate drawn behind the text. */
+  background?: TextBackgroundOptions | null;
 }
 
 export interface Point {

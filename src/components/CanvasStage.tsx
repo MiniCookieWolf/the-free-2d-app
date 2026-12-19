@@ -1,7 +1,8 @@
-import { Maximize2, Minus, PanelLeft, PanelRight, Pause, Plus } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { Maximize2, Minus, PanelLeft, PanelRight, Pause, Pipette, Plus } from 'lucide-react';
+import { useEffect, useRef, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { engine } from '../bridge';
-import { clamp } from '../engine/types';
+import { clamp, colorToCss } from '../engine/types';
 import {
   adoptArtworkIdentity,
   beginNewArtworkIdentity,
@@ -23,6 +24,8 @@ export function CanvasStage() {
   const eraserSize = useStudio((s) => s.eraser.size);
   const smudgeSize = useStudio((s) => s.smudge.size);
   const blurSize = useStudio((s) => s.blur.size);
+  const liquifySize = useStudio((s) => s.liquify.size);
+  const holdPick = useStudio((s) => s.holdPick);
   const zoom = useStudio((s) => s.view.zoom);
   const playing = useStudio((s) => s.playback.playing);
   const playbackFrameIndex = useStudio((s) => s.playback.frameIndex);
@@ -104,8 +107,17 @@ export function CanvasStage() {
           ? smudgeSize
           : activeTool === 'blur'
             ? blurSize
-            : 0;
-  const showRing = ['brush', 'eraser', 'smudge', 'blur'].includes(activeTool) && !playing;
+            : activeTool === 'liquify'
+              ? liquifySize
+              : 0;
+  const showRing = ['brush', 'eraser', 'smudge', 'blur', 'liquify'].includes(activeTool) && !playing;
+  const hideRing = () => {
+    if (ringRef.current) ringRef.current.style.opacity = '0';
+  };
+
+  useEffect(() => {
+    if (!showRing) hideRing();
+  }, [showRing]);
 
   useEffect(() => {
     ringSizeRef.current = clamp(ringDiameter * zoom, 6, 900);
@@ -126,7 +138,9 @@ export function CanvasStage() {
     const ring = ringRef.current;
     const container = containerRef.current;
     if (!ring || !container) return;
-    if (!showRing || e.pointerType === 'touch') {
+    // Touch never shows the hover ring; a lifted stylus (no contact pressure or
+    // buttons) hides it instead of leaving a ring stuck where the pen left.
+    if (!showRing || e.pointerType === 'touch' || (e.pointerType === 'pen' && e.buttons === 0 && e.pressure === 0)) {
       ring.style.opacity = '0';
       return;
     }
@@ -139,7 +153,11 @@ export function CanvasStage() {
   };
 
   const onPointerLeave = () => {
-    if (ringRef.current) ringRef.current.style.opacity = '0';
+    hideRing();
+  };
+
+  const onStylusRelease = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'pen') hideRing();
   };
 
   return (
@@ -149,6 +167,9 @@ export function CanvasStage() {
         ref={containerRef}
         onPointerMove={onPointerMove}
         onPointerLeave={onPointerLeave}
+        onPointerUp={onStylusRelease}
+        onPointerCancel={onStylusRelease}
+        onLostPointerCapture={onStylusRelease}
         data-tool={activeTool}
         data-ring={showRing ? '1' : '0'}
       >
@@ -211,6 +232,44 @@ export function CanvasStage() {
             <Maximize2 size={14} />
           </IconButton>
         </div>
+
+        {holdPick &&
+          createPortal(
+            <div
+              key={holdPick.key}
+              className={`pst-hold-pick is-${holdPick.phase}`}
+              style={{ left: holdPick.clientX, top: holdPick.clientY, '--hold-ms': `${holdPick.durationMs}ms` } as CSSProperties}
+              role="status"
+              aria-live="polite"
+              aria-label={holdPick.phase === 'charging' ? 'Hold to pick color' : 'Picked color'}
+              data-hold-phase={holdPick.phase}
+              data-hold-ms={holdPick.durationMs}
+            >
+              {holdPick.phase === 'charging' ? (
+                <>
+                  <svg className="pst-hold-pick-ring" viewBox="0 0 48 48" aria-hidden="true">
+                    <circle className="pst-hold-pick-ring-bg" cx="24" cy="24" r="21" />
+                    <circle className="pst-hold-pick-ring-fill" cx="24" cy="24" r="21" pathLength={100} />
+                  </svg>
+                  <span className="pst-hold-pick-core">
+                    <Pipette size={18} strokeWidth={2.2} />
+                  </span>
+                  <span className="pst-hold-pick-label">Hold to pick</span>
+                </>
+              ) : (
+                <>
+                  <span
+                    className="pst-hold-pick-core is-picked"
+                    style={{ background: colorToCss(holdPick.color ?? { r: 0, g: 0, b: 0, a: 1 }, 1) }}
+                  >
+                    <Pipette size={18} strokeWidth={2.2} />
+                  </span>
+                  <span className="pst-hold-pick-label">Picked</span>
+                </>
+              )}
+            </div>,
+            document.body,
+          )}
       </div>
     </div>
   );

@@ -10,11 +10,12 @@ interface SliderControl {
   max: number;
   step: number;
   display: string;
+  unit: 'px' | '%';
   onChange: (value: number) => void;
 }
 
 function buildControls(state: ReturnType<typeof useStudio.getState>): SliderControl[] {
-  const { activeTool, brush, eraser, smudge, blur, shape, gradient, bucket, setBrush, setEraser, setSmudge, setBlur, setShape, setGradient, setBucket } = state;
+  const { activeTool, brush, eraser, smudge, blur, liquify, shape, gradient, bucket, setBrush, setEraser, setSmudge, setBlur, setLiquify, setShape, setGradient, setBucket } = state;
   switch (activeTool) {
     case 'brush':
       return [
@@ -26,6 +27,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 320,
           step: 1,
           display: `${Math.round(brush.size)}`,
+          unit: 'px',
           onChange: (v) => setBrush({ size: v }),
         },
         {
@@ -36,6 +38,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 100,
           step: 1,
           display: `${Math.round(brush.opacity * 100)}`,
+          unit: '%',
           onChange: (v) => setBrush({ opacity: v / 100 }),
         },
       ];
@@ -49,6 +52,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 300,
           step: 1,
           display: `${Math.round(eraser.size)}`,
+          unit: 'px',
           onChange: (v) => setEraser({ size: v }),
         },
         {
@@ -59,6 +63,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 100,
           step: 1,
           display: `${Math.round(eraser.opacity * 100)}`,
+          unit: '%',
           onChange: (v) => setEraser({ opacity: v / 100 }),
         },
       ];
@@ -72,6 +77,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 240,
           step: 1,
           display: `${Math.round(smudge.size)}`,
+          unit: 'px',
           onChange: (v) => setSmudge({ size: v }),
         },
         {
@@ -82,6 +88,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 100,
           step: 1,
           display: `${Math.round(smudge.strength * 100)}`,
+          unit: '%',
           onChange: (v) => setSmudge({ strength: v / 100 }),
         },
       ];
@@ -95,6 +102,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 240,
           step: 1,
           display: `${Math.round(blur.size)}`,
+          unit: 'px',
           onChange: (v) => setBlur({ size: v }),
         },
         {
@@ -105,7 +113,33 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 100,
           step: 1,
           display: `${Math.round(blur.strength * 100)}`,
+          unit: '%',
           onChange: (v) => setBlur({ strength: v / 100 }),
+        },
+      ];
+    case 'liquify':
+      return [
+        {
+          id: 'size',
+          label: 'Thickness',
+          value: liquify.size,
+          min: 8,
+          max: 240,
+          step: 1,
+          display: `${Math.round(liquify.size)}`,
+          unit: 'px',
+          onChange: (v) => setLiquify({ size: v }),
+        },
+        {
+          id: 'strength',
+          label: 'Strength',
+          value: Math.round(liquify.strength * 100),
+          min: 5,
+          max: 100,
+          step: 1,
+          display: `${Math.round(liquify.strength * 100)}`,
+          unit: '%',
+          onChange: (v) => setLiquify({ strength: v / 100 }),
         },
       ];
     case 'shape':
@@ -118,6 +152,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 80,
           step: 1,
           display: `${Math.round(shape.strokeWidth)}`,
+          unit: 'px',
           onChange: (v) => setShape({ strokeWidth: v }),
         },
         {
@@ -128,6 +163,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 100,
           step: 1,
           display: `${Math.round(shape.opacity * 100)}`,
+          unit: '%',
           onChange: (v) => setShape({ opacity: v / 100 }),
         },
       ];
@@ -141,6 +177,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 100,
           step: 1,
           display: `${Math.round(gradient.opacity * 100)}`,
+          unit: '%',
           onChange: (v) => setGradient({ opacity: v / 100 }),
         },
       ];
@@ -154,6 +191,7 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           max: 100,
           step: 1,
           display: `${Math.round(bucket.tolerance)}`,
+          unit: '%',
           onChange: (v) => setBucket({ tolerance: v }),
         },
       ];
@@ -167,19 +205,22 @@ export function PaintSliders() {
   const controls = buildControls(state);
   if (controls.length === 0) return null;
   return (
-    <div className="pst-sliders" role="group" aria-label="Tool sliders">
+    <div className="pst-sliders" role="group" aria-label="Tool sliders" data-slider-count={controls.length}>
       {controls.map((c) => {
         const clamped = Math.min(c.max, Math.max(c.min, c.value));
         const pct = ((clamped - c.min) / (c.max - c.min)) * 100;
         const nudge = (dir: 1 | -1) => c.onChange(Math.min(c.max, Math.max(c.min, Math.round((clamped + dir * c.step) * 100) / 100)));
         return (
-          <div key={c.id} className="pst-slider-row" role="group" aria-label={c.label}>
-            <span className="pst-slider-meta" title={c.label}>
+          <div key={c.id} className="pst-slider-row" role="group" aria-label={c.label} data-slider-id={c.id}>
+            <span className="pst-slider-meta" title={`${c.label}: ${c.display}${c.unit}`}>
               <span className="pst-slider-name">{c.label}</span>
               <span className="pst-slider-value">{c.display}</span>
+              <span className="pst-slider-unit" aria-hidden="true">
+                {c.unit}
+              </span>
             </span>
             <button type="button" className="pst-step-btn" onClick={() => nudge(-1)} aria-label={`Decrease ${c.label}`} title={`Decrease ${c.label}`}>
-              <Minus size={12} strokeWidth={2.5} />
+              <Minus size={12} strokeWidth={2.6} />
             </button>
             <input
               type="range"
@@ -193,7 +234,7 @@ export function PaintSliders() {
               onChange={(e) => c.onChange(Number(e.target.value))}
             />
             <button type="button" className="pst-step-btn" onClick={() => nudge(1)} aria-label={`Increase ${c.label}`} title={`Increase ${c.label}`}>
-              <Plus size={12} strokeWidth={2.5} />
+              <Plus size={12} strokeWidth={2.6} />
             </button>
           </div>
         );

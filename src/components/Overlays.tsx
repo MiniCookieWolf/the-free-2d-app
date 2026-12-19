@@ -17,7 +17,7 @@ const CANVAS_KEYS: ShortcutRow[] = [
   { keys: 'Two Fingers', label: 'Rotate canvas (touch circle)' },
   { keys: 'Two Fingers', label: 'Undo (touch tap)' },
   { keys: 'Three Fingers', label: 'Redo (touch tap)' },
-  { keys: 'Long Press', label: 'Quick Eyedropper with Brush (touch)' },
+  { keys: 'Long Press', label: 'Quick Eyedropper (default 0.6 s): hold still with a painting tool (touch, pen or mouse)' },
   { keys: 'Second Finger', label: 'Cancel the current drawing or lasso (touch)' },
   { keys: 'Space + Drag', label: 'Move canvas' },
   { keys: 'Alt + Space + Drag  or  Z + Drag', label: 'Zoom canvas (mouse: wheel)' },
@@ -31,7 +31,8 @@ const CANVAS_KEYS: ShortcutRow[] = [
 ];
 
 const TOOL_KEYS: ShortcutRow[] = [
-  { keys: 'B', label: 'Brush' },
+  { keys: 'B', label: 'Brush (press again to swap Brush / Eraser)' },
+  { keys: 'W', label: 'Liquify' },
   { keys: 'E', label: 'Eraser' },
   { keys: 'S', label: 'Smudge' },
   { keys: 'K', label: 'Blur' },

@@ -130,6 +130,8 @@ function ToolSheet({ onClose }: { onClose: () => void }) {
   const setActiveTool = useStudio((s) => s.setActiveTool);
   const selectMode = useStudio((s) => s.selectMode);
   const setSelectMode = useStudio((s) => s.setSelectMode);
+  const liquify = useStudio((s) => s.liquify);
+  const setLiquify = useStudio((s) => s.setLiquify);
   const symmetry = useStudio((s) => s.symmetry);
   const setSymmetry = useStudio((s) => s.setSymmetry);
   return (
@@ -181,6 +183,34 @@ function ToolSheet({ onClose }: { onClose: () => void }) {
           ))}
         </div>
       </div>
+      <div className="pst-liquify-row">
+        <span className="pst-panel-label">Liquify</span>
+        <div className="pst-seg pst-seg-4" role="group" aria-label="Liquify mode">
+          {(
+            [
+              ['push', 'Push', 'Drag pixels along the stroke like pushing wet paint'],
+              ['twirl', 'Twirl', 'Drag sideways to swirl pixels around the brush'],
+              ['pinch', 'Pinch', 'Pull pixels inward toward the brush centre'],
+              ['bloat', 'Bloat', 'Expand pixels outward from the brush centre'],
+            ] as const
+          ).map(([mode, label, hint]) => (
+            <button
+              key={mode}
+              type="button"
+              className={liquify.mode === mode ? 'is-active' : ''}
+              aria-pressed={liquify.mode === mode}
+              onClick={() => {
+                setLiquify({ mode });
+                setActiveTool('liquify');
+                onClose();
+              }}
+              title={hint}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
       <button
         type="button"
         role="switch"
@@ -197,7 +227,7 @@ function ToolSheet({ onClose }: { onClose: () => void }) {
           <span />
         </span>
       </button>
-      <p className="pst-sheet-hint">Brush, eraser, smudge and blur sizes are on the bottom sliders. Tap a tool to switch to it; switch Select between Rectangle and Lasso here.</p>
+      <p className="pst-sheet-hint">Brush, eraser, smudge, liquify and blur sizes are on the bottom sliders. Tap a tool to switch to it; choose Rectangle or Lasso for Select and Push, Twirl, Pinch or Bloat for Liquify here.</p>
     </>
   );
 }

@@ -83,7 +83,7 @@ export function TouchSettingsModal() {
             </div>
             <div className="touch-tip-line">
               <ShieldCheck size={15} />
-              <span>Stylus pressure, pen buttons mapped by your device, and right-click Quick Eyedropper keep working as before.</span>
+              <span>Stylus pressure, pen buttons mapped by your device, right-click Quick Eyedropper and press-and-hold color picking keep working alongside touch.</span>
             </div>
           </section>
         </div>
@@ -119,14 +119,14 @@ export function TouchSettingsModal() {
           <section className="touch-card">
             <div className="touch-card-head">
               <h4>Quick Eyedropper</h4>
-              <span>Brush tool</span>
+              <span>Hold to pick</span>
             </div>
             <div className="touch-toggle-stack">
               <Toggle
                 checked={settings.quickEyedropper}
                 onChange={(v) => setTouchSettings({ quickEyedropper: v })}
                 label="Quick Eyedropper by long press"
-                hint="Hold a finger on the canvas with the Brush tool to pick up a color without switching tools."
+                hint="Hold still on the canvas with a painting tool (touch, pen or mouse) to pick up a color without switching tools. A ring fills around the cursor while charging."
               />
             </div>
             <div className={`touch-delay-row ${settings.quickEyedropper ? '' : 'is-disabled'}`}>
@@ -143,7 +143,7 @@ export function TouchSettingsModal() {
             </div>
             <div className="touch-tip-line">
               <Pipette size={15} />
-              <span>While holding, touch the canvas with another finger to cancel. The temporary brush mark is discarded.</span>
+              <span>Hold still for the activation time (default 0.60 s). A progress ring shows on the cursor while charging; moving cancels the hold, and with touch a second finger cancels it. The temporary paint mark is discarded.</span>
             </div>
           </section>
         </div>

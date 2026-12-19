@@ -2,16 +2,22 @@ import {
   ClipboardPaste,
   Copy,
   Eye,
+  FlipHorizontal2,
+  FlipVertical2,
   ImagePlus,
   LassoSelect,
   Maximize2,
   Minus,
+  Move,
   Pipette,
   Play,
   Plus,
   Redo2,
+  RotateCcw,
+  RotateCw,
   Ruler,
   Save,
+  Scaling,
   Scissors,
   Shapes,
   SlidersHorizontal,
@@ -20,6 +26,8 @@ import {
   Type,
   Undo2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { engine } from '../bridge';
@@ -158,6 +166,8 @@ function SelectionMenuContent() {
   const doc = useStudio((s) => s.doc);
   const selectMode = useStudio((s) => s.selectMode);
   const setSelectMode = useStudio((s) => s.setSelectMode);
+  const transformMode = useStudio((s) => s.transformMode);
+  const setTransformMode = useStudio((s) => s.setTransformMode);
   const setActiveTool = useStudio((s) => s.setActiveTool);
   const hasSel = !!doc?.selectionActive;
   const actions: { label: string; icon: ReactNode; run: () => void; disabled?: boolean }[] = [
@@ -167,6 +177,14 @@ function SelectionMenuContent() {
     { label: 'Cut', icon: <Scissors size={15} />, run: () => engine.cutSelection(), disabled: !hasSel },
     { label: 'Paste', icon: <ClipboardPaste size={15} />, run: () => engine.pasteClipboard() },
     { label: 'Clear pixels', icon: <Trash2 size={15} />, run: () => engine.clearSelectionPixels('Clear selection'), disabled: !hasSel },
+  ];
+  const quickTransforms: { label: string; title: string; icon: ReactNode; run: () => void }[] = [
+    { label: 'Rotate −15°', title: 'Rotate selection 15° counter-clockwise', icon: <RotateCcw size={14} />, run: () => engine.rotateSelection(-15) },
+    { label: 'Rotate +15°', title: 'Rotate selection 15° clockwise', icon: <RotateCw size={14} />, run: () => engine.rotateSelection(15) },
+    { label: 'Scale 90%', title: 'Scale selection down to 90%', icon: <ZoomOut size={14} />, run: () => engine.scaleSelection(0.9) },
+    { label: 'Scale 110%', title: 'Scale selection up to 110%', icon: <ZoomIn size={14} />, run: () => engine.scaleSelection(1.1) },
+    { label: 'Flip H', title: 'Flip selection horizontally', icon: <FlipHorizontal2 size={14} />, run: () => engine.flipSelection('horizontal') },
+    { label: 'Flip V', title: 'Flip selection vertically', icon: <FlipVertical2 size={14} />, run: () => engine.flipSelection('vertical') },
   ];
   return (
     <div className="pst-pop-body">
@@ -203,6 +221,46 @@ function SelectionMenuContent() {
           </button>
         </div>
       </div>
+      <div className="pst-pop-section">
+        <span className="pst-pop-label">Transform handles</span>
+        <div className="pst-seg pst-seg-2" role="group" aria-label="Transform handle mode">
+          <button
+            type="button"
+            className={transformMode === 'free' ? 'is-active' : ''}
+            aria-pressed={transformMode === 'free'}
+            onClick={() => {
+              setTransformMode('free');
+              setActiveTool('select');
+            }}
+            title="Free transform: drag inside to move, corners and edges to scale, top handle to rotate"
+          >
+            <Move size={12} /> Free
+          </button>
+          <button
+            type="button"
+            className={transformMode === 'perspective' ? 'is-active' : ''}
+            aria-pressed={transformMode === 'perspective'}
+            onClick={() => {
+              setTransformMode('perspective');
+              setActiveTool('select');
+            }}
+            title="Perspective transform: drag each corner independently to skew and taper the selection"
+          >
+            <Scaling size={12} /> Perspective
+          </button>
+        </div>
+      </div>
+      <div className="pst-pop-section">
+        <span className="pst-pop-label">Transform selection</span>
+        <div className="pst-xform-grid" role="group" aria-label="Quick transforms">
+          {quickTransforms.map((t) => (
+            <button key={t.label} type="button" className="pst-xform-btn" onClick={t.run} disabled={!hasSel} title={t.title}>
+              {t.icon}
+              <span>{t.label}</span>
+            </button>
+          ))}
+        </div>
+      </div>
       <div className="pst-menu-grid">
         {actions.map((a) => (
           <button key={a.label} type="button" className="pst-menu-tile" onClick={a.run} disabled={a.disabled}>
@@ -212,9 +270,11 @@ function SelectionMenuContent() {
         ))}
       </div>
       <p className="pst-pop-hint">
-        {selectMode === 'lasso'
-          ? 'Draw around an area with the Select tool to make a freehand selection. Drag inside it to move pixels; painting stays inside the lasso.'
-          : 'Use the Select tool to drag a rectangle, then drag inside it to move pixels. Painting stays inside the selection. Press L for freehand lasso.'}
+        {transformMode === 'perspective'
+          ? 'Perspective mode: drag a corner handle to move that corner freely for a tapered or skewed warp; drag inside to move and use the top handle to rotate. Hold Shift while rotating to snap to 15°.'
+          : selectMode === 'lasso'
+            ? 'Lasso: draw around an area, then drag inside to move, corner or edge handles to scale, and the top handle to rotate (Shift snaps 15°). Switch handles to Perspective to drag corners independently.'
+            : 'Select: drag a rectangle, then move from inside, scale with corner or edge handles, and rotate with the top handle (Shift snaps 15°). Switch handles to Perspective to drag corners independently.'}
       </p>
     </div>
   );

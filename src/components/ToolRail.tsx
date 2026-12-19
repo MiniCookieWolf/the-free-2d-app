@@ -10,6 +10,7 @@ import {
   Shapes,
   SquareDashed,
   Type,
+  Waves,
   ZoomIn,
   ArrowLeftRight,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ export const TOOLS: ToolDef[] = [
   { id: 'eraser', label: 'Eraser', key: 'E', icon: Eraser, group: 0 },
   { id: 'smudge', label: 'Smudge', key: 'S', icon: Fingerprint, group: 0 },
   { id: 'blur', label: 'Blur', key: 'K', icon: Droplets, group: 0 },
+  { id: 'liquify', label: 'Liquify', key: 'W', icon: Waves, group: 0 },
   { id: 'bucket', label: 'Bucket Fill', key: 'G', icon: PaintBucket, group: 1 },
   { id: 'gradient', label: 'Gradient', key: 'F', icon: Blend, group: 1 },
   { id: 'shape', label: 'Shapes', key: 'U', icon: Shapes, group: 1 },

@@ -10,6 +10,7 @@ import {
   Film,
   Layers,
   Lock,
+  Minus,
   Pause,
   Play,
   Plus,
@@ -22,7 +23,7 @@ import {
 } from 'lucide-react';
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { engine } from '../bridge';
-import type { DocInfo, FrameInfo, OnionSettings, PlayMode, PlaybackState } from '../engine/types';
+import type { DocInfo, FrameInfo, OnionSettings, PlayMode, PlaybackState, TrackKeyframeInfo } from '../engine/types';
 import { usePopover } from '../hooks';
 import { useStudio } from '../store';
 import { Chip, IconButton, Slider, Toggle } from './ui';
@@ -207,6 +208,18 @@ function FrameStrip({ doc, playback, frames }: { doc: DocInfo; playback: Playbac
 
 /* ---------------- Layer tracks (Flash-style separated layers) ---------- */
 
+interface SpanDragState {
+  trackId: string;
+  /** Frame column of the keyframe being resized. */
+  kfFrame: number;
+  startDuration: number;
+  duration: number;
+  startX: number;
+  pointerId: number;
+  /** Cell column under the grip (used when the grip is clicked without dragging). */
+  cellCol: number;
+}
+
 function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackState }) {
   const tracks = doc.layerTracks;
   const frameCount = Math.max(1, doc.layerFrameCount);
@@ -215,9 +228,21 @@ function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackStat
   const shownCol = playback.playing && playback.frameIndex != null ? playback.frameIndex : activeCol;
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [spanDrag, setSpanDrag] = useState<SpanDragState | null>(null);
   const renameRef = useRef<HTMLInputElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
   const cols = Array.from({ length: frameCount }, (_, i) => i);
+
+  // Keyframe span that owns the editing playhead on the active row.
+  const activeTrack = tracks.find((t) => t.id === activeTrackId) ?? tracks[0] ?? null;
+  const activeSorted = activeTrack ? activeTrack.keyframes.slice().sort((a, b) => a.frame - b.frame) : [];
+  let ownerKf: TrackKeyframeInfo | null = null;
+  for (const k of activeSorted) {
+    if (k.frame <= activeCol) ownerKf = k;
+    else break;
+  }
+  if (!ownerKf) ownerKf = activeSorted[0] ?? null;
+  const ownerDuration = ownerKf ? Math.max(1, ownerKf.duration) : 1;
 
   useEffect(() => {
     if (renamingId) {
@@ -238,8 +263,24 @@ function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackStat
     setRenamingId(null);
   };
 
+  const setOwnerDuration = (next: number) => {
+    if (!ownerKf || !activeTrack) return;
+    const value = Math.round(next);
+    if (!Number.isFinite(value) || value < 1) return;
+    engine.setKeyframeDuration(value, ownerKf.frame, activeTrack.id);
+  };
+
+  const cancelSpanDrag = (pointerId: number) => {
+    if (spanDrag && spanDrag.pointerId === pointerId) setSpanDrag(null);
+  };
+
   return (
-    <div className="layer-timeline" ref={gridRef} role="grid" aria-label="Layer timeline">
+    <div className={`layer-timeline ${spanDrag ? 'is-span-resizing' : ''}`} ref={gridRef} role="grid" aria-label="Layer timeline">
+      {spanDrag && (
+        <div className="lt-span-tip" role="status" aria-live="polite">
+          Hold {spanDrag.duration} frame{spanDrag.duration === 1 ? '' : 's'}
+        </div>
+      )}
       <div className="lt-grid" style={{ gridTemplateColumns: `160px repeat(${frameCount}, 24px)` }}>
         <div className="lt-corner">
           <span>Layers</span>
@@ -270,6 +311,18 @@ function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackStat
         {tracks.map((track) => {
           const kfFrames = track.keyframes.map((k) => k.frame).sort((a, b) => a - b);
           const kfSet = new Set(kfFrames);
+          const kfDuration = new Map<number, number>();
+          const kfByFrame = new Map<number, TrackKeyframeInfo>();
+          for (const k of track.keyframes) kfByFrame.set(k.frame, k);
+          const sorted = track.keyframes.slice().sort((a, b) => a.frame - b.frame);
+          const spanEnds = new Map<number, { kfFrame: number; duration: number }>();
+          sorted.forEach((k, i) => {
+            const next = sorted[i + 1];
+            const dur = Math.max(1, (next ? next.frame : frameCount) - k.frame);
+            kfDuration.set(k.frame, dur);
+            const endCell = Math.min(frameCount - 1, k.frame + dur - 1);
+            spanEnds.set(endCell, { kfFrame: k.frame, duration: dur });
+          });
           const firstKf = kfFrames[0] ?? 0;
           return (
             <Fragment key={track.id}>
@@ -336,10 +389,13 @@ function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackStat
                 const state = isKf ? 'kf' : held ? 'held' : 'empty';
                 const isSelected = track.id === activeTrackId && c === activeCol;
                 const isPlayingCol = playback.playing && c === playback.frameIndex;
+                const curKf = isKf ? kfByFrame.get(c) : undefined;
+                const curDur = curKf ? Math.max(1, curKf.duration) : 0;
+                const spanEnd = spanEnds.get(c);
                 const title = isKf
-                  ? `Keyframe · ${track.name} · frame ${c + 1} — drawing here edits this keyframe`
+                  ? `Keyframe · ${track.name} · frame ${c + 1} (holds ${curDur} frame${curDur === 1 ? '' : 's'}) — drawing here edits this keyframe`
                   : held
-                    ? `Held frame (keyframe ${prevKf + 1}) — drawing edits that keyframe; double-click or F6 inserts an independent keyframe here`
+                    ? `Held frame (keyframe ${prevKf + 1}, ${kfDuration.get(prevKf) ?? 1} frames) — drawing edits that keyframe; double-click or F6 inserts an independent keyframe here`
                     : 'Empty frame — press F6 or F7 to add a keyframe here';
                 return (
                   <button
@@ -350,7 +406,7 @@ function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackStat
                     data-cell-state={state}
                     className={`lt-cell is-${state} ${c === activeCol ? 'is-col-active' : ''} ${
                       isSelected ? 'is-selected' : ''
-                    } ${isPlayingCol ? 'is-playing' : ''}`}
+                    } ${isPlayingCol ? 'is-playing' : ''} ${spanEnd ? 'is-span-end' : ''}`}
                     onClick={() => engine.setTimelineCell(track.id, c)}
                     onDoubleClick={() => {
                       engine.setTimelineCell(track.id, c);
@@ -360,6 +416,68 @@ function LayerTimeline({ doc, playback }: { doc: DocInfo; playback: PlaybackStat
                     aria-label={`${track.name}, frame ${c + 1}, ${isKf ? 'keyframe' : held ? 'held frame' : 'empty frame'}`}
                   >
                     {isKf && <span className="lt-kf-dot" aria-hidden="true" />}
+                    {spanEnd && (
+                      <span
+                        className={`lt-span-grip ${spanDrag && spanDrag.trackId === track.id && spanDrag.kfFrame === spanEnd.kfFrame ? 'is-dragging' : ''}`}
+                        role="slider"
+                        aria-label={`Resize keyframe at frame ${spanEnd.kfFrame + 1} hold duration`}
+                        aria-valuemin={1}
+                        aria-valuemax={600}
+                        aria-valuenow={spanDrag && spanDrag.trackId === track.id && spanDrag.kfFrame === spanEnd.kfFrame ? spanDrag.duration : spanEnd.duration}
+                        title={`Drag to change this keyframe's hold duration (${spanEnd.duration} frame${spanEnd.duration === 1 ? '' : 's'})`}
+                        data-lt-span-kf={spanEnd.kfFrame}
+                        data-lt-span-track={track.id}
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        onPointerDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          try {
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                          } catch {
+                            /* ignore */
+                          }
+                          setSpanDrag({
+                            trackId: track.id,
+                            kfFrame: spanEnd.kfFrame,
+                            startDuration: spanEnd.duration,
+                            duration: spanEnd.duration,
+                            startX: e.clientX,
+                            pointerId: e.pointerId,
+                            cellCol: c,
+                          });
+                        }}
+                        onPointerMove={(e) => {
+                          if (!spanDrag || spanDrag.pointerId !== e.pointerId || spanDrag.trackId !== track.id || spanDrag.kfFrame !== spanEnd.kfFrame) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const delta = Math.round((e.clientX - spanDrag.startX) / 24);
+                          const next = Math.max(1, Math.min(600, spanDrag.startDuration + delta));
+                          if (next !== spanDrag.duration) setSpanDrag({ ...spanDrag, duration: next });
+                        }}
+                        onPointerUp={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!spanDrag || spanDrag.pointerId !== e.pointerId || spanDrag.trackId !== track.id || spanDrag.kfFrame !== spanEnd.kfFrame) return;
+                          const drag = spanDrag;
+                          setSpanDrag(null);
+                          try {
+                            e.currentTarget.releasePointerCapture(e.pointerId);
+                          } catch {
+                            /* ignore */
+                          }
+                          if (drag.duration !== drag.startDuration) {
+                            engine.setKeyframeDuration(drag.duration, drag.kfFrame, drag.trackId);
+                          } else {
+                            engine.setTimelineCell(drag.trackId, drag.cellCol);
+                          }
+                        }}
+                        onPointerCancel={(e) => {
+                          e.stopPropagation();
+                          cancelSpanDrag(e.pointerId);
+                        }}
+                      />
+                    )}
                   </button>
                 );
               })}
@@ -385,6 +503,24 @@ function Timeline() {
   const activeIndex = doc.activeFrameIndex;
   const shownIndex = playback.playing && playback.frameIndex != null ? playback.frameIndex : activeIndex;
   const stepFps = (delta: number) => engine.setFps(doc.fps + delta);
+
+  // Active-row keyframe that owns the editing playhead in the layer timeline.
+  const ltTracks = doc.layerTracks;
+  const ltActiveTrack = ltTracks.find((t) => t.id === doc.activeTrackId) ?? ltTracks[0] ?? null;
+  const ltSorted = ltActiveTrack ? ltActiveTrack.keyframes.slice().sort((a, b) => a.frame - b.frame) : [];
+  let ltOwner: TrackKeyframeInfo | null = null;
+  for (const k of ltSorted) {
+    if (k.frame <= doc.activeColumn) ltOwner = k;
+    else break;
+  }
+  if (!ltOwner) ltOwner = ltSorted[0] ?? null;
+  const ltDuration = ltOwner ? Math.max(1, ltOwner.duration) : 1;
+  const setLtDuration = (next: number) => {
+    if (!ltOwner || !ltActiveTrack) return;
+    const value = Math.round(next);
+    if (!Number.isFinite(value) || value < 1) return;
+    engine.setKeyframeDuration(value, ltOwner.frame, ltActiveTrack.id);
+  };
 
   return (
     <div className={`timeline ${isLayers ? 'is-layer-timeline' : ''}`}>
@@ -476,7 +612,7 @@ function Timeline() {
                 type="button"
                 className="btn btn-small btn-soft"
                 onClick={() => engine.insertKeyframe(true)}
-                title="Insert blank keyframe (F7) — start an empty independent drawing at this frame"
+                title="Add blank keyframe (F7) — on a held cell inserts a blank keyframe here; on an existing keyframe adds a new blank keyframe column right after it without overwriting the drawing"
               >
                 <FilePlus2 size={14} />
                 Blank
@@ -499,6 +635,50 @@ function Timeline() {
                 <Film size={14} />
                 Frame
               </button>
+              <div
+                className="lt-duration"
+                role="group"
+                aria-label="Keyframe hold duration"
+                title="How many frames the selected keyframe stays on screen. Extending shifts later keyframes on this layer right (and grows the timeline); shrinking shifts them left. You can also drag the coloured grip at the end of a keyframe span in the timeline."
+              >
+                <span className="lt-duration-label">Hold</span>
+                <button
+                  type="button"
+                  className="lt-duration-btn"
+                  onClick={() => ltOwner && ltActiveTrack && engine.nudgeKeyframeDuration(-1, ltOwner.frame, ltActiveTrack.id)}
+                  disabled={!ltOwner || ltDuration <= 1}
+                  title="Shorten keyframe hold by 1 frame"
+                  aria-label="Decrease keyframe duration"
+                >
+                  <Minus size={12} strokeWidth={2.6} />
+                </button>
+                <label className="lt-duration-field">
+                  <input
+                    type="number"
+                    min={1}
+                    max={600}
+                    step={1}
+                    value={ltOwner ? ltDuration : 1}
+                    disabled={!ltOwner}
+                    aria-label="Keyframe duration in frames"
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 1) setLtDuration(v);
+                    }}
+                  />
+                  <span>f</span>
+                </label>
+                <button
+                  type="button"
+                  className="lt-duration-btn"
+                  onClick={() => ltOwner && ltActiveTrack && engine.nudgeKeyframeDuration(1, ltOwner.frame, ltActiveTrack.id)}
+                  disabled={!ltOwner}
+                  title="Lengthen keyframe hold by 1 frame"
+                  aria-label="Increase keyframe duration"
+                >
+                  <Plus size={12} strokeWidth={2.6} />
+                </button>
+              </div>
               <IconButton
                 tip="Delete current frame"
                 tipPos="top"

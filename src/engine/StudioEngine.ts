@@ -1,4 +1,15 @@
-import { BLEND_MODES, DEFAULT_BACKGROUND, DEFAULT_SHAPE_SETTINGS, DEFAULT_TOUCH_SETTINGS, clamp, cloneCanvas, colorToCss, hexToRgb, rgbToHex } from './types';
+import {
+  BLEND_MODES,
+  DEFAULT_BACKGROUND,
+  DEFAULT_LIQUIFY_SETTINGS,
+  DEFAULT_SHAPE_SETTINGS,
+  DEFAULT_TOUCH_SETTINGS,
+  clamp,
+  cloneCanvas,
+  colorToCss,
+  hexToRgb,
+  rgbToHex,
+} from './types';
 import type {
   BackgroundSettings,
   BlendMode,
@@ -14,7 +25,10 @@ import type {
   EyedropperSettings,
   FrameInfo,
   GradientSettings,
+  HoldPickIndicator,
   LayerInfo,
+  LiquifyMode,
+  LiquifySettings,
   LayerKind,
   LayerTrackInfo,
   MixerSettings,
@@ -32,6 +46,7 @@ import type {
   LegacyProjectFileData,
   Rect,
   SelectionMode,
+  SelectionTransformMode,
   TimelineStyle,
   ShapeSettings,
   SmudgeSettings,
@@ -78,6 +93,7 @@ import {
   safeFilename,
 } from './exporters';
 import { buildDemoArtwork } from './demo';
+import { renderTextBlock } from './textRender';
 import {
   mixPremultipliedPixel,
   mixStraightInto,
@@ -128,6 +144,7 @@ export type ToolId =
   | 'eraser'
   | 'smudge'
   | 'blur'
+  | 'liquify'
   | 'bucket'
   | 'gradient'
   | 'shape'
@@ -153,6 +170,8 @@ export interface EngineCallbacks {
   onPickedColor?: (color: ColorValue) => void;
   /** Live colour currently carried by a wet mixing brush (null when the stroke ends). */
   onMixColor?: (color: ColorValue | null) => void;
+  /** Cursor indicator for Quick Eyedropper (charging progress while holding, then picked flash). */
+  onHoldPick?: (state: HoldPickIndicator | null) => void;
   onRequestText?: (pos: Point) => void;
   onToast?: (message: string, tone?: ToastTone) => void;
   onBusy?: (busy: BusyState | null) => void;
@@ -338,6 +357,21 @@ interface SmudgeGesture extends GestureBase {
   changed: boolean;
 }
 
+interface LiquifyGesture extends GestureBase {
+  kind: 'liquify';
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  last: Point;
+  carry: number;
+  size: number;
+  strength: number;
+  mode: LiquifyMode;
+  changed: boolean;
+}
+
 interface BlurGesture extends GestureBase {
   kind: 'blur';
   prev: DocSnapshot;
@@ -396,27 +430,49 @@ interface SelectNewGesture extends GestureBase {
   previous: SelectionSnapshot | null;
 }
 
-interface SelectMoveGesture extends GestureBase {
-  kind: 'select-move';
+interface SelectionTransformBase {
   prev: DocSnapshot;
+  previousSel: SelectionSnapshot;
   frame: InternalFrame;
   layer: InternalLayer;
   original: HTMLCanvasElement;
   working: HTMLCanvasElement;
   floatCanvas: HTMLCanvasElement;
+  /** Selection bounding box (clamped to the document) when the transform began. */
+  baseRect: Rect;
+  /** Unclamped selection bounding rect when the transform began. */
   baseSel: Rect;
-  start: Point;
-  moved: boolean;
-  lasso: boolean;
-  /** Freehand outline and its bounding-box mask captured when the drag began. */
+  /** Oriented selection frame corners [TL, TR, BR, BL] in document space when the transform began. */
+  baseQuad: Point[];
+  /** Full selection outline for lasso / already-transformed selections; null for a plain rectangle. */
   basePoints: Point[] | null;
+  /** Freehand or polygon selection mask cropped to baseRect; null for a plain rectangle. */
   baseMask: HTMLCanvasElement | null;
+  plainRect: boolean;
 }
 
-/** Restorable selection state, including freehand outline and raster mask. */
+interface SelectTransformGesture extends GestureBase, SelectionTransformBase {
+  kind: 'select-transform';
+  mode: 'move' | 'scale' | 'rotate' | 'perspective';
+  /** Corner (0-3) or edge (4-7) handle index; -1 for move/rotate. */
+  handle: number;
+  start: Point;
+  startAngle: number;
+  center: Point;
+  moved: boolean;
+  /** Current oriented selection frame (TL, TR, BR, BL). */
+  quad: Point[];
+  /** Current document-space affine delta for move/scale/rotate. */
+  affine: Affine | null;
+  /** Current document-space homography for perspective corner drags. */
+  homography: number[] | null;
+}
+
+/** Restorable selection state, including freehand outline, transform frame and raster mask. */
 interface SelectionSnapshot {
   rect: Rect | null;
   points: Point[] | null;
+  quad: Point[] | null;
   path: Path2D | null;
   mask: Uint8Array | null;
   maskCanvas: HTMLCanvasElement | null;
@@ -452,11 +508,12 @@ interface ResizeBrushGesture extends GestureBase {
 type Gesture =
   | StrokeGesture
   | SmudgeGesture
+  | LiquifyGesture
   | BlurGesture
   | ShapeGesture
   | GradientGesture
   | SelectNewGesture
-  | SelectMoveGesture
+  | SelectTransformGesture
   | PanGesture
   | EyedropGesture
   | RotateGesture
@@ -562,6 +619,150 @@ function buildPolygonPath(points: Point[]): Path2D {
   return path;
 }
 
+/* ---------------- Selection transform geometry helpers ---------------- */
+
+type Affine = [number, number, number, number, number, number];
+
+function cloneQuad(q: Point[]): Point[] {
+  return q.map((p) => ({ x: p.x, y: p.y }));
+}
+
+function quadFromRect(r: Rect): Point[] {
+  return [
+    { x: r.x, y: r.y },
+    { x: r.x + r.w, y: r.y },
+    { x: r.x + r.w, y: r.y + r.h },
+    { x: r.x, y: r.y + r.h },
+  ];
+}
+
+function quadCenter(q: Point[]): Point {
+  let x = 0;
+  let y = 0;
+  for (const p of q) {
+    x += p.x;
+    y += p.y;
+  }
+  return { x: x / q.length, y: y / q.length };
+}
+
+function quadMid(a: Point, b: Point): Point {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+function distPoints(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function quadChanged(a: Point[], b: Point[]): boolean {
+  for (let i = 0; i < 4; i++) {
+    if (Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y) > 0.02) return true;
+  }
+  return false;
+}
+
+/** True when all four corners form a non-degenerate convex quad in consistent winding. */
+function quadIsConvex(q: Point[]): boolean {
+  if (q.length !== 4) return false;
+  let sign = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = q[i];
+    const b = q[(i + 1) % 4];
+    const c = q[(i + 2) % 4];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (Math.abs(cross) < 1e-4) return false;
+    const s = Math.sign(cross);
+    if (sign === 0) sign = s;
+    else if (s !== sign) return false;
+  }
+  const area = Math.abs(
+    q.reduce((sum, p, i) => {
+      const n = q[(i + 1) % 4];
+      return sum + p.x * n.y - n.x * p.y;
+    }, 0),
+  );
+  return area > 4;
+}
+
+function applyAffine(m: Affine, p: Point): Point {
+  return { x: m[0] * p.x + m[2] * p.y + m[4], y: m[1] * p.x + m[3] * p.y + m[5] };
+}
+
+/**
+ * Affine map fixing `origin` whose linear part sends basis (u, v) to (u2, v2).
+ * Canvas-style matrix [a, b, c, d, e, f]: x' = a*x + c*y + e, y' = b*x + d*y + f.
+ */
+function affineFromOriginBasis(origin: Point, u: Point, v: Point, u2: Point, v2: Point): Affine {
+  const det = u.x * v.y - u.y * v.x;
+  if (Math.abs(det) < 1e-9) return [1, 0, 0, 1, 0, 0];
+  const m00 = (u2.x * v.y - v2.x * u.y) / det;
+  const m01 = (-u2.x * v.x + v2.x * u.x) / det;
+  const m10 = (u2.y * v.y - v2.y * u.y) / det;
+  const m11 = (-u2.y * v.x + v2.y * u.x) / det;
+  const e = origin.x - (m00 * origin.x + m01 * origin.y);
+  const f = origin.y - (m10 * origin.x + m11 * origin.y);
+  return [m00, m10, m01, m11, e, f];
+}
+
+function rotationAffine(center: Point, angle: number): Affine {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  return [cos, sin, -sin, cos, center.x - cos * center.x + sin * center.y, center.y - sin * center.x - cos * center.y];
+}
+
+/** Solve an n x n linear system with partial pivoting. */
+function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  const m = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(m[r][col]) > Math.abs(m[piv][col])) piv = r;
+    }
+    if (Math.abs(m[piv][col]) < 1e-10) return null;
+    if (piv !== col) {
+      const tmp = m[col];
+      m[col] = m[piv];
+      m[piv] = tmp;
+    }
+    const dv = m[col][col];
+    for (let c = col; c <= n; c++) m[col][c] /= dv;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = m[r][col];
+      if (f === 0) continue;
+      for (let c = col; c <= n; c++) m[r][c] -= f * m[col][c];
+    }
+  }
+  return m.map((row) => row[n]);
+}
+
+/** Projective homography (row-major 3x3, h8 = 1) mapping four source points to four destination points. */
+function solveHomography(src: Point[], dst: Point[]): number[] | null {
+  if (src.length !== 4 || dst.length !== 4) return null;
+  const A: number[][] = [];
+  const b: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const x = src[i].x;
+    const y = src[i].y;
+    const X = dst[i].x;
+    const Y = dst[i].y;
+    A.push([x, y, 1, 0, 0, 0, -X * x, -X * y]);
+    b.push(X);
+    A.push([0, 0, 0, x, y, 1, -Y * x, -Y * y]);
+    b.push(Y);
+  }
+  const h = solveLinearSystem(A, b);
+  if (!h || h.some((v) => !Number.isFinite(v))) return null;
+  return [...h, 1];
+}
+
+function applyHomography(h: number[], p: Point): Point {
+  const w = h[6] * p.x + h[7] * p.y + h[8];
+  if (Math.abs(w) < 1e-9) return { x: p.x, y: p.y };
+  return { x: (h[0] * p.x + h[1] * p.y + h[2]) / w, y: (h[3] * p.x + h[4] * p.y + h[5]) / w };
+}
+
 /** Even-odd / ray-cast hit test for a freehand lasso outline. */
 function pointInPolygon(points: Point[], p: Point): boolean {
   let inside = false;
@@ -613,6 +814,8 @@ export class StudioEngine {
   selection: Rect | null = null;
   /** Freehand lasso outline, when the active selection is not a rectangle. */
   private selectionPoints: Point[] | null = null;
+  /** Oriented selection frame [TL, TR, BR, BL] after rotation/scale/perspective; null for an axis-aligned rect. */
+  private selectionQuad: Point[] | null = null;
   private selectionPath: Path2D | null = null;
   /** Rasterised selection mask (1 = selected) used by per-pixel tools. */
   private selectionMask: Uint8Array | null = null;
@@ -638,7 +841,9 @@ export class StudioEngine {
   };
   smudge: SmudgeSettings = { size: 42, strength: 0.65 };
   blur: BlurSettings = { size: 46, strength: 0.65 };
+  liquify: LiquifySettings = { ...DEFAULT_LIQUIFY_SETTINGS };
   selectMode: SelectionMode = 'rect';
+  transformMode: SelectionTransformMode = 'free';
   bucket: BucketSettings = { tolerance: 18, contiguous: true };
   gradient: GradientSettings = { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 };
   shape: ShapeSettings = { ...DEFAULT_SHAPE_SETTINGS };
@@ -716,6 +921,14 @@ export class StudioEngine {
   private gesture: Gesture | null = null;
   private touchSession: TouchSession | null = null;
   private touchLongPressTimer = 0;
+  /** Hold-to-pick timer for pen and mouse contacts (touch uses the touch session flags). */
+  private pointerHoldTimer = 0;
+  private pointerHold: { pointerId: number; clientX: number; clientY: number; startX: number; startY: number } | null = null;
+  /** Quick Eyedropper cursor indicator state (charging hold / picked flash). */
+  private holdIndicatorPhase: 'charging' | 'picked' | null = null;
+  private holdVisualSource: 'touch' | 'pointer' | null = null;
+  private holdPickKey = 0;
+  private holdPickedTimer = 0;
   private activePenPointers = new Set<number>();
   private spaceDown = false;
   /** Held gesture keys: Z = zoom-drag, R = rotate-drag. */
@@ -798,6 +1011,14 @@ export class StudioEngine {
     window.clearTimeout(this.antsHandle);
     window.clearTimeout(this.touchLongPressTimer);
     this.touchLongPressTimer = 0;
+    window.clearTimeout(this.pointerHoldTimer);
+    this.pointerHoldTimer = 0;
+    this.pointerHold = null;
+    window.clearTimeout(this.holdPickedTimer);
+    this.holdPickedTimer = 0;
+    this.holdIndicatorPhase = null;
+    this.holdVisualSource = null;
+    this.callbacks.onHoldPick?.(null);
     this.touchSession = null;
     this.activePenPointers.clear();
     this.gesture = null;
@@ -1749,7 +1970,14 @@ export class StudioEngine {
               alphaLock: t.alphaLock,
               clipping: t.clipping,
               thumbnail: kf ? this.layerThumb(kf.layer) : '',
-              keyframes: t.keyframes.map((k) => ({ id: k.id, frame: k.frame })),
+              keyframes: (() => {
+                const sorted = t.keyframes.slice().sort((a, b) => a.frame - b.frame);
+                return sorted.map((k, i) => ({
+                  id: k.id,
+                  frame: k.frame,
+                  duration: Math.max(1, (i + 1 < sorted.length ? sorted[i + 1].frame : layerColumns) - k.frame),
+                }));
+              })(),
             };
           })
       : [];
@@ -1939,6 +2167,93 @@ export class StudioEngine {
       if (this.selectionPath) ctx.stroke(this.selectionPath);
       else ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
       ctx.restore();
+    }
+
+    // selection transform frame: scale/edge/rotate grips or perspective corners
+    if (
+      this.activeTool === 'select' &&
+      this.selection &&
+      !this.playback.playing &&
+      (!this.gesture || this.gesture.kind === 'select-transform')
+    ) {
+      const quad = this.gesture && this.gesture.kind === 'select-transform' ? this.gesture.quad : this.getSelectionQuad();
+      if (quad && quad.length === 4) {
+        const z = Math.max(0.05, this.view.scale || 1);
+        const u = 1 / z;
+        const geo = this.transformHandleGeometry(quad, z);
+        ctx.save();
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        // Frame outline
+        ctx.beginPath();
+        ctx.moveTo(quad[0].x, quad[0].y);
+        ctx.lineTo(quad[1].x, quad[1].y);
+        ctx.lineTo(quad[2].x, quad[2].y);
+        ctx.lineTo(quad[3].x, quad[3].y);
+        ctx.closePath();
+        ctx.strokeStyle = 'rgba(255,255,255,0.88)';
+        ctx.lineWidth = 3 * u;
+        ctx.stroke();
+        ctx.strokeStyle = '#2f80ed';
+        ctx.lineWidth = 1.5 * u;
+        ctx.stroke();
+        // Rotate stem
+        ctx.beginPath();
+        ctx.moveTo(geo.topMid.x, geo.topMid.y);
+        ctx.lineTo(geo.rotate.x, geo.rotate.y);
+        ctx.strokeStyle = 'rgba(255,255,255,0.88)';
+        ctx.lineWidth = 3 * u;
+        ctx.stroke();
+        ctx.strokeStyle = '#2f80ed';
+        ctx.lineWidth = 1.5 * u;
+        ctx.stroke();
+        const square = (p: Point, half: number) => {
+          const h2 = half * u;
+          ctx.beginPath();
+          ctx.rect(p.x - h2, p.y - h2, h2 * 2, h2 * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.strokeStyle = '#2f80ed';
+          ctx.lineWidth = 1.6 * u;
+          ctx.stroke();
+        };
+        const circle = (p: Point, r: number) => {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, r * u, 0, Math.PI * 2);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+          ctx.strokeStyle = '#2f80ed';
+          ctx.lineWidth = 1.6 * u;
+          ctx.stroke();
+        };
+        // Rotate handle with a small arc glyph
+        circle(geo.rotate, 7);
+        ctx.beginPath();
+        ctx.arc(geo.rotate.x, geo.rotate.y, 3.3 * u, 0.55, Math.PI * 1.7);
+        ctx.strokeStyle = '#2f80ed';
+        ctx.lineWidth = 1.5 * u;
+        ctx.stroke();
+        const ax = geo.rotate.x + 3.3 * u * Math.cos(0.55);
+        const ay = geo.rotate.y + 3.3 * u * Math.sin(0.55);
+        ctx.beginPath();
+        ctx.moveTo(ax - 2.6 * u, ay - 0.7 * u);
+        ctx.lineTo(ax, ay);
+        ctx.lineTo(ax + 0.2 * u, ay - 2.8 * u);
+        ctx.stroke();
+        if (this.transformMode === 'perspective') {
+          for (let k = 0; k < 4; k++) {
+            circle(quad[k], 7);
+            ctx.beginPath();
+            ctx.arc(quad[k].x, quad[k].y, 2.2 * u, 0, Math.PI * 2);
+            ctx.fillStyle = '#2f80ed';
+            ctx.fill();
+          }
+        } else {
+          for (let e = 0; e < 4; e++) circle(geo.edges[e], 4.2);
+          for (let k = 0; k < 4; k++) square(quad[k], 5);
+        }
+        ctx.restore();
+      }
     }
     void docToPx;
 
@@ -2382,9 +2697,20 @@ export class StudioEngine {
     this.requestRender();
   }
 
+  setLiquify(l: LiquifySettings) {
+    this.liquify = { ...l };
+    this.requestRender();
+  }
+
   setSelectMode(mode: SelectionMode) {
     this.selectMode = mode === 'lasso' ? 'lasso' : 'rect';
     this.updateCursor();
+  }
+
+  setTransformMode(mode: SelectionTransformMode) {
+    this.transformMode = mode === 'perspective' ? 'perspective' : 'free';
+    this.updateCursor();
+    this.requestRender();
   }
 
   setBucket(b: BucketSettings) {
@@ -2439,7 +2765,7 @@ export class StudioEngine {
 
   setTouchSettings(patch: Partial<TouchGestureSettings>) {
     const next = { ...this.touchSettings, ...patch };
-    next.quickEyedropperDelay = clamp(Number(next.quickEyedropperDelay) || 0.5, 0.1, 2);
+    next.quickEyedropperDelay = Math.round(clamp(Number(next.quickEyedropperDelay) || 0.6, 0.1, 2) * 20) / 20;
     this.touchSettings = next;
   }
 
@@ -2459,6 +2785,10 @@ export class StudioEngine {
   private updateCursor() {
     const canvas = this.viewCanvas;
     if (!canvas) return;
+    if (this.gesture && this.gesture.kind === 'select-transform') {
+      canvas.style.cursor = this.gesture.mode === 'move' ? 'move' : 'grabbing';
+      return;
+    }
     if (this.gesture && ['pan', 'rotate', 'zoom-drag', 'resize-brush'].includes(this.gesture.kind)) {
       canvas.style.cursor = this.gesture.kind === 'zoom-drag' ? 'zoom-in' : 'grabbing';
       return;
@@ -2507,6 +2837,7 @@ export class StudioEngine {
     if (this.activeTool === 'eraser') return this.eraser.size;
     if (this.activeTool === 'smudge') return this.smudge.size;
     if (this.activeTool === 'blur') return this.blur.size;
+    if (this.activeTool === 'liquify') return this.liquify.size;
     if (this.activeTool === 'brush') return this.brush.size;
     return 0;
   }
@@ -2584,9 +2915,11 @@ export class StudioEngine {
         clipping: false,
         keyframes: [],
       };
-      // A new layer row starts with a blank keyframe at frame 1; insert a
-      // keyframe further along to start drawing on a later frame independently.
-      track.keyframes.push(this.makeTrackKeyframe(track, 0));
+      // A new layer row starts blank: base keyframe at frame 1 plus a blank
+      // keyframe at the current playhead column when it is further along.
+      const col = clamp(this.activeColumn, 0, Math.max(0, this.layerFrameCount - 1));
+      if (col > 0) track.keyframes.push(this.makeTrackKeyframe(track, 0));
+      track.keyframes.push(this.makeTrackKeyframe(track, col));
       this.layerTracks.splice(activeIdx + 1, 0, track);
       this.activeTrackId = track.id;
       this.ghostKey = '';
@@ -3229,7 +3562,12 @@ export class StudioEngine {
    * Insert a keyframe on the active layer row at the playhead.
    * - `blank = false` clones the currently visible drawing into a new
    *   independent keyframe, so you can tweak the previous drawing.
-   * - `blank = true` creates a new empty keyframe.
+   * - `blank = true` creates a new empty keyframe. On a held cell it inserts a
+   *   blank keyframe right at the playhead. When the playhead already sits on a
+   *   keyframe, it adds a new frame column right after it with a blank
+   *   keyframe instead of overwriting the existing drawing, then moves the
+   *   playhead onto the new blank keyframe. This makes Blank always add a new
+   *   blank drawing cell, matching the frame-strip Blank button.
    * Drawing on a held (non-keyframe) cell edits the keyframe that owns it;
    * inserting a keyframe first gives that frame its own illustration layer.
    */
@@ -3241,29 +3579,44 @@ export class StudioEngine {
     if (!track) return;
     const col = clamp(this.activeColumn, 0, Math.max(0, this.layerFrameCount - 1));
     const existing = track.keyframes.find((k) => k.frame === col);
-    if (existing) {
-      if (!blank) {
-        this.callbacks.onToast?.('This layer already has a keyframe at this frame.', 'info');
-        return;
-      }
-      const prev = this.snapshot();
-      existing.layer.canvas = makeCanvas(this.width, this.height);
-      this.ghostKey = '';
-      this.pushHistory('Blank keyframe', prev, this.layerBytes());
+    if (existing && !blank) {
+      this.callbacks.onToast?.('This layer already has a keyframe at this frame.', 'info');
       return;
     }
     if (track.keyframes.length >= MAX_TRACK_KEYFRAMES) {
       this.callbacks.onToast?.(`A layer can hold up to ${MAX_TRACK_KEYFRAMES} keyframes.`, 'info');
       return;
     }
+    let targetCol = col;
+    let insertColumn = false;
+    if (existing && blank) {
+      if (this.layerFrameCount >= MAX_LAYER_FRAMES) {
+        this.callbacks.onToast?.(`The timeline can hold up to ${MAX_LAYER_FRAMES} frames.`, 'info');
+        return;
+      }
+      insertColumn = true;
+      targetCol = col + 1;
+    }
     const prev = this.snapshot();
+    if (insertColumn) {
+      // Shift every row's later keyframes right to make room for the new blank column.
+      for (const t of this.layerTracks) {
+        for (const k of t.keyframes) {
+          if (k.frame >= targetCol) k.frame++;
+        }
+        t.keyframes.sort((a, b) => a.frame - b.frame);
+      }
+      this.layerFrameCount = Math.min(MAX_LAYER_FRAMES, this.layerFrameCount + 1);
+    }
     const src = this.resolveTrackKeyframe(track, col);
     const canvas = blank
       ? makeCanvas(this.width, this.height)
       : cloneCanvas(src ? src.layer.canvas : makeCanvas(this.width, this.height));
-    const kf = this.makeTrackKeyframe(track, col, canvas);
+    const kf = this.makeTrackKeyframe(track, targetCol, canvas);
     track.keyframes.push(kf);
     track.keyframes.sort((a, b) => a.frame - b.frame);
+    if (insertColumn) this.activeColumn = clamp(targetCol, 0, this.layerFrameCount - 1);
+    this.clearSelectionState();
     this.ghostKey = '';
     this.pushHistory(blank ? 'Insert blank keyframe' : 'Insert keyframe', prev, this.layerBytes());
   }
@@ -3295,6 +3648,85 @@ export class StudioEngine {
       this.ghostKey = '';
       this.pushHistory('Clear keyframe', prev, 0);
     }
+  }
+
+  /**
+   * Change how many frame columns a keyframe stays on screen (its hold).
+   * Extending inserts held frames after the keyframe and shifts later
+   * keyframes on the same row right; shrinking removes held frames and shifts
+   * them left. Other rows are untouched except that the timeline grows/shrinks
+   * so every row still fits. Undoable as one history step.
+   */
+  setKeyframeDuration(duration: number, frame?: number, trackId?: string): boolean {
+    if (!this.inLayerTimeline() || this.gesture) return false;
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    const track = trackId ? this.layerTracks.find((t) => t.id === trackId) : this.getActiveTrack();
+    if (!track) return false;
+    const col = clamp(Math.round(frame ?? this.activeColumn), 0, Math.max(0, this.layerFrameCount - 1));
+    const sorted = track.keyframes.slice().sort((a, b) => a.frame - b.frame);
+    const kf = sorted.find((k) => k.frame === col) ?? this.resolveTrackKeyframe(track, col);
+    if (!kf) return false;
+    const idx = sorted.findIndex((k) => k.id === kf.id);
+    const next = sorted[idx + 1];
+    const oldDuration = Math.max(1, (next ? next.frame : this.layerFrameCount) - kf.frame);
+    const rawTarget = Math.round(Number.isFinite(duration) ? duration : oldDuration);
+    if (!Number.isFinite(rawTarget) || rawTarget === oldDuration) return false;
+    let desired = clamp(rawTarget, 1, MAX_LAYER_FRAMES);
+    let delta = desired - oldDuration;
+    if (delta > 0) {
+      const laterBase = sorted.slice(idx + 1).reduce((mx, k) => Math.max(mx, k.frame), -1);
+      const capByTimeline = MAX_LAYER_FRAMES - this.layerFrameCount;
+      const capByLater = laterBase >= 0 ? MAX_LAYER_FRAMES - 1 - laterBase : Number.POSITIVE_INFINITY;
+      const capByKeyframe = MAX_LAYER_FRAMES - kf.frame - oldDuration;
+      const allowed = Math.min(delta, capByTimeline, capByLater, capByKeyframe);
+      if (allowed <= 0) {
+        this.callbacks.onToast?.(`The timeline can hold up to ${MAX_LAYER_FRAMES} frames.`, 'info');
+        return false;
+      }
+      delta = allowed;
+      desired = oldDuration + delta;
+    }
+    const prev = this.snapshot();
+    for (const k of track.keyframes) {
+      if (k.frame > kf.frame) k.frame += delta;
+    }
+    track.keyframes.sort((a, b) => a.frame - b.frame);
+    let maxFrameAfter = 0;
+    for (const t of this.layerTracks) {
+      for (const k of t.keyframes) {
+        if (k.frame > maxFrameAfter) maxFrameAfter = k.frame;
+      }
+    }
+    const nextCount =
+      delta > 0
+        ? Math.max(this.layerFrameCount + delta, maxFrameAfter + 1, kf.frame + desired)
+        : Math.max(this.layerFrameCount + delta, maxFrameAfter + 1, 1);
+    if (delta < 0 && !next && nextCount >= this.layerFrameCount) {
+      this.callbacks.onToast?.('Another layer has frames at the end of the timeline, so this hold cannot shrink further.', 'info');
+      return false;
+    }
+    this.layerFrameCount = clamp(nextCount, 1, MAX_LAYER_FRAMES);
+    this.activeColumn = clamp(this.activeColumn, 0, this.layerFrameCount - 1);
+    this.clearSelectionState();
+    this.ghostKey = '';
+    this.pushHistory('Adjust keyframe duration', prev, 0);
+    return true;
+  }
+
+  /** Convenience wrapper used by keyframe duration steppers (+/- frames). */
+  nudgeKeyframeDuration(deltaFrames: number, frame?: number, trackId?: string): boolean {
+    if (!this.inLayerTimeline()) return false;
+    const track = trackId ? this.layerTracks.find((t) => t.id === trackId) : this.getActiveTrack();
+    if (!track) return false;
+    const col = clamp(Math.round(frame ?? this.activeColumn), 0, Math.max(0, this.layerFrameCount - 1));
+    const sorted = track.keyframes.slice().sort((a, b) => a.frame - b.frame);
+    const kf = sorted.find((k) => k.frame === col) ?? this.resolveTrackKeyframe(track, col);
+    if (!kf) return false;
+    const idx = sorted.findIndex((k) => k.id === kf.id);
+    const next = sorted[idx + 1];
+    const cur = Math.max(1, (next ? next.frame : this.layerFrameCount) - kf.frame);
+    return this.setKeyframeDuration(cur + Math.round(deltaFrames), kf.frame, track.id);
   }
 
   /** Insert a plain frame column after the playhead, shifting later keyframes right (F5). */
@@ -3748,6 +4180,9 @@ export class StudioEngine {
       case 'smudge':
         this.startSmudgeGesture(e, pt, layer);
         break;
+      case 'liquify':
+        this.startLiquifyGesture(e, pt, layer);
+        break;
       case 'blur':
         this.startBlurGesture(e, pt, layer);
         break;
@@ -3763,6 +4198,7 @@ export class StudioEngine {
       default:
         break;
     }
+    if (e.pointerType !== 'touch') this.schedulePointerHold(e);
   }
 
   /* ---------------- Touchscreen navigation & shortcuts ---------------- */
@@ -3771,7 +4207,115 @@ export class StudioEngine {
     if (this.touchLongPressTimer) {
       window.clearTimeout(this.touchLongPressTimer);
       this.touchLongPressTimer = 0;
+      this.clearHoldCharging('touch');
     }
+  }
+
+  private clearPointerHoldTimer() {
+    if (this.pointerHoldTimer) {
+      window.clearTimeout(this.pointerHoldTimer);
+      this.pointerHoldTimer = 0;
+      this.clearHoldCharging('pointer');
+    }
+  }
+
+  private showHoldCharging(clientX: number, clientY: number, durationMs: number, source: 'touch' | 'pointer') {
+    if (this.holdPickedTimer) {
+      window.clearTimeout(this.holdPickedTimer);
+      this.holdPickedTimer = 0;
+    }
+    this.holdIndicatorPhase = 'charging';
+    this.holdVisualSource = source;
+    this.holdPickKey++;
+    this.callbacks.onHoldPick?.({ phase: 'charging', clientX, clientY, durationMs, key: this.holdPickKey });
+  }
+
+  private clearHoldCharging(source?: 'touch' | 'pointer') {
+    if (this.holdIndicatorPhase !== 'charging') return;
+    if (source && this.holdVisualSource !== source) return;
+    this.holdIndicatorPhase = null;
+    this.holdVisualSource = null;
+    this.callbacks.onHoldPick?.(null);
+  }
+
+  private showHoldPicked(clientX: number, clientY: number, color: ColorValue) {
+    if (this.holdPickedTimer) window.clearTimeout(this.holdPickedTimer);
+    this.holdIndicatorPhase = 'picked';
+    this.holdVisualSource = null;
+    this.holdPickKey++;
+    const key = this.holdPickKey;
+    this.callbacks.onHoldPick?.({ phase: 'picked', clientX, clientY, durationMs: 750, color, key });
+    this.holdPickedTimer = window.setTimeout(() => {
+      this.holdPickedTimer = 0;
+      if (this.holdIndicatorPhase === 'picked' && this.holdPickKey === key) {
+        this.holdIndicatorPhase = null;
+        this.callbacks.onHoldPick?.(null);
+      }
+    }, 800);
+  }
+
+  /** True for gestures that temporarily mark the canvas and can be discarded for Quick Eyedropper. */
+  private isHoldPickableGesture(g: Gesture | null): boolean {
+    return !!g && (g.kind === 'stroke' || g.kind === 'smudge' || g.kind === 'blur');
+  }
+
+  private quickPickAt(pt: Point): ColorValue | null {
+    const picked = this.pickColor(pt);
+    if (picked) {
+      this.callbacks.onToast?.(
+        `Quick Eyedropper picked ${rgbToHex(Math.round(picked.r), Math.round(picked.g), Math.round(picked.b))}.`,
+        'info',
+      );
+    }
+    return picked;
+  }
+
+  /** Pen and mouse press-and-hold: after the delay, discard the temporary mark and pick the color. */
+  private schedulePointerHold(e: PointerEvent) {
+    this.clearPointerHoldTimer();
+    this.pointerHold = null;
+    if (!this.touchSettings.quickEyedropper) return;
+    if (this.playback.playing) return;
+    if (!this.isHoldPickableGesture(this.gesture)) return;
+    this.pointerHold = {
+      pointerId: e.pointerId,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      startX: e.clientX,
+      startY: e.clientY,
+    };
+    const delayMs = Math.round(clamp(this.touchSettings.quickEyedropperDelay, 0.1, 2) * 1000);
+    this.showHoldCharging(e.clientX, e.clientY, delayMs, 'pointer');
+    this.pointerHoldTimer = window.setTimeout(() => this.activatePointerHold(e.pointerId), delayMs);
+  }
+
+  private activatePointerHold(pointerId: number) {
+    this.pointerHoldTimer = 0;
+    const hold = this.pointerHold;
+    if (!hold || hold.pointerId !== pointerId) {
+      this.clearHoldCharging('pointer');
+      return;
+    }
+    if (this.playback.playing) {
+      this.pointerHold = null;
+      this.clearHoldCharging('pointer');
+      return;
+    }
+    const g = this.gesture;
+    if (!g || g.pointerId !== pointerId || !this.isHoldPickableGesture(g)) {
+      this.pointerHold = null;
+      this.clearHoldCharging('pointer');
+      return;
+    }
+    const pt = this.clientToDoc(hold.clientX, hold.clientY);
+    const hx = hold.clientX;
+    const hy = hold.clientY;
+    this.cancelActiveGesture();
+    this.pointerHold = null;
+    const picked = this.quickPickAt(pt);
+    if (picked) this.showHoldPicked(hx, hy, picked);
+    else this.clearHoldCharging('pointer');
+    this.updateCursor();
   }
 
   private updateTouchPoint(session: TouchSession, track: TouchTrack, x: number, y: number) {
@@ -3831,16 +4375,16 @@ export class StudioEngine {
     this.touchSession.points.set(e.pointerId, track);
     this.startPrimaryPointer(e);
     const started = this.gesture as Gesture | null;
-    // Long-press Quick Eyedropper (Brush tool only, while the temporary stroke is active).
+    // Long-press Quick Eyedropper (painting tools, while the temporary mark is active).
     if (
       this.touchSettings.quickEyedropper &&
-      this.activeTool === 'brush' &&
       started &&
-      started.kind === 'stroke' &&
-      started.pointerId === e.pointerId
+      started.pointerId === e.pointerId &&
+      this.isHoldPickableGesture(started)
     ) {
       this.touchSession.longPressCandidate = true;
       const delayMs = Math.round(clamp(this.touchSettings.quickEyedropperDelay, 0.1, 2) * 1000);
+      this.showHoldCharging(e.clientX, e.clientY, delayMs, 'touch');
       this.touchLongPressTimer = window.setTimeout(() => this.activateTouchLongPress(e.pointerId), delayMs);
     }
   }
@@ -3938,29 +4482,33 @@ export class StudioEngine {
   private activateTouchLongPress(pointerId: number) {
     this.touchLongPressTimer = 0;
     const s = this.touchSession;
-    if (!s || s.primaryId !== pointerId || !s.longPressCandidate) return;
+    if (!s || s.primaryId !== pointerId || !s.longPressCandidate) {
+      this.clearHoldCharging('touch');
+      return;
+    }
     const track = s.points.get(pointerId);
-    if (!track) return;
-    if (this.playback.playing || this.activeTool !== 'brush') {
+    if (!track) {
+      this.clearHoldCharging('touch');
+      return;
+    }
+    if (this.playback.playing || !['brush', 'eraser', 'smudge', 'blur'].includes(this.activeTool)) {
       s.longPressCandidate = false;
+      this.clearHoldCharging('touch');
       return;
     }
     const g = this.gesture;
-    if (!g || g.kind !== 'stroke' || g.pointerId !== pointerId) {
+    if (!this.isHoldPickableGesture(g) || g!.pointerId !== pointerId) {
       s.longPressCandidate = false;
+      this.clearHoldCharging('touch');
       return;
     }
     s.longPressCandidate = false;
     this.cancelActiveGesture();
     s.longPressActive = true;
     s.hadLongPress = true;
-    const picked = this.pickColor(this.clientToDoc(track.x, track.y));
-    if (picked) {
-      this.callbacks.onToast?.(
-        `Quick Eyedropper picked ${rgbToHex(Math.round(picked.r), Math.round(picked.g), Math.round(picked.b))}.`,
-        'info',
-      );
-    }
+    const picked = this.quickPickAt(this.clientToDoc(track.x, track.y));
+    if (picked) this.showHoldPicked(track.startX, track.startY, picked);
+    else this.clearHoldCharging('touch');
     this.updateCursor();
   }
 
@@ -3976,15 +4524,15 @@ export class StudioEngine {
         g.layer.canvas = g.original;
         break;
       case 'smudge':
+      case 'liquify':
       case 'blur':
       case 'shape':
       case 'gradient':
         g.layer.canvas = g.original;
         break;
-      case 'select-move':
+      case 'select-transform':
         g.layer.canvas = g.original;
-        if (g.lasso && g.basePoints) this.setLassoSelection(g.basePoints);
-        else this.selection = { ...g.baseSel };
+        this.restoreSelectionState(g.previousSel);
         selectionChanged = true;
         break;
       case 'select-new':
@@ -4000,6 +4548,16 @@ export class StudioEngine {
   }
 
   private onPointerMove = (e: PointerEvent) => {
+    if (this.pointerHold && this.pointerHold.pointerId === e.pointerId) {
+      const moved = Math.hypot(e.clientX - this.pointerHold.startX, e.clientY - this.pointerHold.startY);
+      if (moved > 10) {
+        this.clearPointerHoldTimer();
+        this.pointerHold = null;
+      } else {
+        this.pointerHold.clientX = e.clientX;
+        this.pointerHold.clientY = e.clientY;
+      }
+    }
     if (e.pointerType === 'touch') {
       const s = this.touchSession;
       if (s) {
@@ -4017,8 +4575,28 @@ export class StudioEngine {
         if (s.nav) return;
       }
     }
+    if (!this.gesture && !e.buttons && this.activeTool === 'select' && this.selection && !this.playback.playing) {
+      this.updateSelectionHoverCursor(e);
+    }
     this.handleGestureMove(e);
   };
+
+  private updateSelectionHoverCursor(e: PointerEvent) {
+    const canvas = this.viewCanvas;
+    if (!canvas) return;
+    const pt = this.clientToDoc(e.clientX, e.clientY);
+    const hit = this.hitTestTransformHandles(pt, e.pointerType);
+    if (hit) {
+      if (hit.mode === 'rotate') canvas.style.cursor = 'grab';
+      else if (hit.mode === 'perspective') canvas.style.cursor = 'crosshair';
+      else if (hit.handle < 4) canvas.style.cursor = hit.handle === 0 || hit.handle === 2 ? 'nwse-resize' : 'nesw-resize';
+      else canvas.style.cursor = hit.handle === 4 || hit.handle === 6 ? 'ns-resize' : 'ew-resize';
+    } else if (this.isPointSelected(pt)) {
+      canvas.style.cursor = 'move';
+    } else {
+      canvas.style.cursor = 'crosshair';
+    }
+  }
 
   private handleGestureMove(e: PointerEvent) {
     const g = this.gesture;
@@ -4046,6 +4624,13 @@ export class StudioEngine {
         const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
         const events: PointerEvent[] = coalesced.length ? coalesced : [e];
         for (const ev of events) this.processSmudgePoint(g, this.clientToDoc(ev.clientX, ev.clientY));
+        if (g.changed) this.requestRender();
+        return;
+      }
+      case 'liquify': {
+        const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+        const events: PointerEvent[] = coalesced.length ? coalesced : [e];
+        for (const ev of events) this.processLiquifyPoint(g, this.clientToDoc(ev.clientX, ev.clientY));
         if (g.changed) this.requestRender();
         return;
       }
@@ -4088,22 +4673,8 @@ export class StudioEngine {
         this.requestRender();
         return;
       }
-      case 'select-move': {
-        const pt = this.clientToDoc(e.clientX, e.clientY);
-        const dx = Math.round(pt.x - g.start.x);
-        const dy = Math.round(pt.y - g.start.y);
-        if (dx === 0 && dy === 0) return;
-        g.moved = true;
-        const nx = g.baseSel.x + dx;
-        const ny = g.baseSel.y + dy;
-        if (g.lasso && g.basePoints) {
-          const shifted = g.basePoints.map((p) => ({ x: p.x + dx, y: p.y + dy }));
-          this.setLassoSelection(shifted);
-        } else {
-          this.selection = { ...g.baseSel, x: nx, y: ny };
-        }
-        this.redrawSelectionMove(g, nx, ny);
-        this.requestRender();
+      case 'select-transform': {
+        this.applyTransformInput(g, this.clientToDoc(e.clientX, e.clientY), e.shiftKey);
         return;
       }
       case 'rotate': {
@@ -4136,6 +4707,10 @@ export class StudioEngine {
   }
 
   private onPointerUp = (e: PointerEvent) => {
+    if (this.pointerHold && this.pointerHold.pointerId === e.pointerId) {
+      this.clearPointerHoldTimer();
+      this.pointerHold = null;
+    }
     if (e.pointerType === 'touch') {
       this.onTouchPointerUp(e, false);
       return;
@@ -4158,6 +4733,8 @@ export class StudioEngine {
       this.processStrokePoint(g, pt, this.eventPressure(e), true);
     } else if (g.kind === 'smudge') {
       this.processSmudgePoint(g, this.clientToDoc(e.clientX, e.clientY));
+    } else if (g.kind === 'liquify') {
+      this.processLiquifyPoint(g, this.clientToDoc(e.clientX, e.clientY));
     } else if (g.kind === 'blur') {
       this.processBlurPoint(g, this.clientToDoc(e.clientX, e.clientY));
     } else if (g.kind === 'shape') {
@@ -4172,11 +4749,17 @@ export class StudioEngine {
       const last = g.points[g.points.length - 1];
       if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 0.5) g.points.push({ ...pt });
       if (g.points.length >= 3) this.setLassoSelection(g.points);
+    } else if (g.kind === 'select-transform') {
+      this.applyTransformInput(g, this.clientToDoc(e.clientX, e.clientY), e.shiftKey);
     }
     this.finishGesture();
   }
 
   private onPointerCancel = (e: PointerEvent) => {
+    if (this.pointerHold && this.pointerHold.pointerId === e.pointerId) {
+      this.clearPointerHoldTimer();
+      this.pointerHold = null;
+    }
     if (e.pointerType === 'touch') {
       this.onTouchPointerUp(e, true);
       return;
@@ -4282,6 +4865,15 @@ export class StudioEngine {
         }
         break;
       }
+      case 'liquify': {
+        if (g.changed && this.canvasesDiffer(g.original, g.working)) {
+          this.pushHistory('Liquify', g.prev, 0);
+        } else {
+          g.layer.canvas = g.original;
+          this.requestRender();
+        }
+        break;
+      }
       case 'blur': {
         if (g.changed) {
           this.pushHistory('Blur stroke', g.prev, 0);
@@ -4321,19 +4913,23 @@ export class StudioEngine {
         this.requestRender();
         break;
       }
-      case 'select-move': {
+      case 'select-transform': {
         if (g.moved) {
-          if (!g.lasso) {
-            this.selection = {
-              ...g.baseSel,
-              x: this.selection ? this.selection.x : g.baseSel.x,
-              y: this.selection ? this.selection.y : g.baseSel.y,
-            };
-          }
+          if (g.homography) this.renderTransform(g, true);
           this.antsStart = performance.now();
-          this.pushHistory('Move selection', g.prev, 0);
+          const label =
+            g.mode === 'move'
+              ? 'Move selection'
+              : g.mode === 'rotate'
+                ? 'Rotate selection'
+                : g.mode === 'perspective'
+                  ? 'Perspective transform'
+                  : 'Scale selection';
+          this.pushHistory(label, g.prev, 0);
         } else {
           g.layer.canvas = g.original;
+          this.restoreSelectionState(g.previousSel);
+          this.emitDoc();
           this.requestRender();
         }
         break;
@@ -5328,6 +5924,194 @@ export class StudioEngine {
     g.changed = true;
   }
 
+  /* ---------------- Liquify ---------------- */
+
+  private startLiquifyGesture(e: PointerEvent, pt: Point, layer: InternalLayer) {
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to use Liquify.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const original = layer.canvas;
+    const working = cloneCanvas(original);
+    layer.canvas = working;
+    const mode = this.liquify.mode === 'twirl' || this.liquify.mode === 'pinch' || this.liquify.mode === 'bloat' ? this.liquify.mode : 'push';
+    const g: LiquifyGesture = {
+      kind: 'liquify',
+      pointerId: e.pointerId,
+      prev,
+      frame: this.getActiveFrame(),
+      layer,
+      original,
+      working,
+      last: { ...pt },
+      carry: 0,
+      size: clamp(this.liquify.size, 8, 240),
+      strength: clamp(this.liquify.strength, 0.05, 1),
+      mode,
+      changed: false,
+    };
+    this.gesture = g;
+    // Pinch and bloat act on the spot as well as along a drag so a tap is useful.
+    if (mode === 'pinch' || mode === 'bloat') {
+      this.liquifyDab(g, pt.x, pt.y, 0, 0);
+      g.changed = true;
+    }
+    this.requestRender();
+  }
+
+  private processLiquifyPoint(g: LiquifyGesture, pt: Point) {
+    const dx = pt.x - g.last.x;
+    const dy = pt.y - g.last.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.05) return;
+    const step = Math.max(2, g.size * 0.11);
+    const ux = dx / dist;
+    const uy = dy / dist;
+    let traveled = 0;
+    let guard = 0;
+    while (guard++ < 1200) {
+      const remaining = dist - traveled;
+      if (g.carry + remaining < step) break;
+      const need = step - g.carry;
+      traveled += need;
+      const t = clamp(traveled / dist, 0, 1);
+      const px = g.last.x + dx * t;
+      const py = g.last.y + dy * t;
+      this.liquifyDab(g, px, py, ux * step, uy * step);
+      g.carry = 0;
+    }
+    g.carry += dist - traveled;
+    g.last = { ...pt };
+    g.changed = true;
+  }
+
+  /**
+   * Warp one local patch of the working layer around (cx, cy). The brush
+   * footprint uses a smooth radial falloff; sampling is bilinear on
+   * premultiplied alpha so transparent edges do not fringe. `moveX/moveY` is
+   * the drag step for Push and drives Twirl's rotation direction/amount.
+   */
+  private liquifyDab(g: LiquifyGesture, cx: number, cy: number, moveX: number, moveY: number) {
+    const W = this.width;
+    const H = this.height;
+    const r = Math.max(2, g.size / 2);
+    if (cx + r < 0 || cy + r < 0 || cx - r > W || cy - r > H) return;
+    const mode = g.mode;
+    const reach =
+      mode === 'push'
+        ? Math.max(r + Math.hypot(moveX, moveY) * g.strength + 2, r * 1.05 + 2)
+        : mode === 'twirl'
+          ? r * 1.16 + 2
+          : mode === 'pinch'
+            ? r * 1.27 + 2
+            : r * 1.03 + 2;
+    const P = Math.ceil(reach);
+    const x0 = clamp(Math.floor(cx - P), 0, W);
+    const y0 = clamp(Math.floor(cy - P), 0, H);
+    const x1 = clamp(Math.ceil(cx + P), 0, W);
+    const y1 = clamp(Math.ceil(cy + P), 0, H);
+    const pw = x1 - x0;
+    const ph = y1 - y0;
+    if (pw < 2 || ph < 2) return;
+    const wctx = g.working.getContext('2d')!;
+    let img: ImageData;
+    try {
+      img = wctx.getImageData(x0, y0, pw, ph);
+    } catch {
+      return;
+    }
+    const src = img.data;
+    const out = new Uint8ClampedArray(src);
+    const dbox = Math.ceil(r) + 1;
+    const bx0 = Math.max(x0, Math.floor(cx - dbox));
+    const by0 = Math.max(y0, Math.floor(cy - dbox));
+    const bx1 = Math.min(x1, Math.ceil(cx + dbox));
+    const by1 = Math.min(y1, Math.ceil(cy + dbox));
+    const r2 = r * r;
+    const angleStep = mode === 'twirl' ? clamp(moveX / Math.max(2, r * 0.6), -1, 1) * 0.55 * g.strength : 0;
+    const zoomK = mode === 'pinch' ? 1 + g.strength * 0.16 : mode === 'bloat' ? 1 - g.strength * 0.14 : 1;
+    const pushX = mode === 'push' ? moveX * g.strength : 0;
+    const pushY = mode === 'push' ? moveY * g.strength : 0;
+    const selection = this.selection;
+    const alphaLock = g.layer.alphaLock;
+    for (let py = by0; py < by1; py++) {
+      const fy = py + 0.5;
+      const oy = fy - cy;
+      for (let px = bx0; px < bx1; px++) {
+        const fx = px + 0.5;
+        const ox = fx - cx;
+        const d2 = ox * ox + oy * oy;
+        if (d2 >= r2) continue;
+        if (selection && !this.isPixelSelected(px, py)) continue;
+        const d = Math.sqrt(d2);
+        const t = 1 - d / r;
+        const fall = t * t * (3 - 2 * t);
+        if (fall <= 0) continue;
+        let sx = fx;
+        let sy = fy;
+        if (mode === 'push') {
+          sx = fx - pushX * fall;
+          sy = fy - pushY * fall;
+        } else if (mode === 'twirl') {
+          const a = angleStep * fall;
+          const ca = Math.cos(a);
+          const sa = Math.sin(a);
+          sx = cx + ox * ca + oy * sa;
+          sy = cy - ox * sa + oy * ca;
+        } else {
+          const f = 1 + (zoomK - 1) * fall;
+          sx = cx + ox * f;
+          sy = cy + oy * f;
+        }
+        const lx = sx - x0 - 0.5;
+        const ly = sy - y0 - 0.5;
+        const ix = Math.floor(lx);
+        const iy = Math.floor(ly);
+        const tx = lx - ix;
+        const ty = ly - iy;
+        let pr = 0;
+        let pg = 0;
+        let pb = 0;
+        let pa = 0;
+        for (let nj = 0; nj <= 1; nj++) {
+          const yy = iy + nj;
+          if (yy < 0 || yy >= ph) continue;
+          const wy = nj === 0 ? 1 - ty : ty;
+          for (let ni = 0; ni <= 1; ni++) {
+            const xx = ix + ni;
+            if (xx < 0 || xx >= pw) continue;
+            const wx = ni === 0 ? 1 - tx : tx;
+            const wgt = wx * wy;
+            if (wgt <= 0) continue;
+            const si = (yy * pw + xx) * 4;
+            const a = (src[si + 3] / 255) * wgt;
+            pr += (src[si] / 255) * a;
+            pg += (src[si + 1] / 255) * a;
+            pb += (src[si + 2] / 255) * a;
+            pa += a;
+          }
+        }
+        if (pa <= 0.0001) continue;
+        const di = ((py - y0) * pw + (px - x0)) * 4;
+        if (alphaLock) {
+          const keepA = src[di + 3] / 255;
+          if (keepA <= 0.0001) continue;
+          out[di] = clamp((pr / pa) * 255, 0, 255);
+          out[di + 1] = clamp((pg / pa) * 255, 0, 255);
+          out[di + 2] = clamp((pb / pa) * 255, 0, 255);
+          out[di + 3] = src[di + 3];
+        } else {
+          out[di] = clamp((pr / pa) * 255, 0, 255);
+          out[di + 1] = clamp((pg / pa) * 255, 0, 255);
+          out[di + 2] = clamp((pb / pa) * 255, 0, 255);
+          out[di + 3] = clamp(pa * 255, 0, 255);
+        }
+      }
+    }
+    wctx.putImageData(new ImageData(out, pw, ph), x0, y0);
+  }
+
   /* ---------------- Blur brush ---------------- */
 
   /**
@@ -5894,6 +6678,7 @@ export class StudioEngine {
   private clearSelectionState() {
     this.selection = null;
     this.selectionPoints = null;
+    this.selectionQuad = null;
     this.selectionPath = null;
     this.selectionMask = null;
     this.selectionMaskCanvas = null;
@@ -5903,6 +6688,7 @@ export class StudioEngine {
     return {
       rect: this.selection ? { ...this.selection } : null,
       points: this.selectionPoints ? this.selectionPoints.map((p) => ({ ...p })) : null,
+      quad: this.selectionQuad ? cloneQuad(this.selectionQuad) : null,
       path: this.selectionPath,
       mask: this.selectionMask,
       maskCanvas: this.selectionMaskCanvas,
@@ -5916,13 +6702,21 @@ export class StudioEngine {
     }
     this.selection = snap.rect ? { ...snap.rect } : null;
     this.selectionPoints = snap.points ? snap.points.map((p) => ({ ...p })) : null;
+    this.selectionQuad = snap.quad ? cloneQuad(snap.quad) : null;
     this.selectionPath = snap.path;
     this.selectionMask = snap.mask;
     this.selectionMaskCanvas = snap.maskCanvas;
   }
 
-  /** Build a freehand lasso selection from document-space points. */
-  private setLassoSelection(points: Point[]) {
+  /** Oriented selection frame [TL, TR, BR, BL]; falls back to the bounding rect. */
+  private getSelectionQuad(): Point[] | null {
+    if (!this.selection) return null;
+    if (this.selectionQuad && this.selectionQuad.length === 4) return cloneQuad(this.selectionQuad);
+    return quadFromRect(this.selection);
+  }
+
+  /** Build a freehand lasso / transformed polygon selection from document-space points. */
+  private setLassoSelection(points: Point[], quad: Point[] | null = null) {
     if (points.length < 3) {
       this.clearSelectionState();
       return;
@@ -5978,6 +6772,7 @@ export class StudioEngine {
     }
     this.selection = rect;
     this.selectionPoints = points.map((p) => ({ ...p }));
+    this.selectionQuad = quad && quad.length === 4 ? cloneQuad(quad) : null;
     this.selectionPath = path;
     this.selectionMask = mask;
     this.selectionMaskCanvas = maskCanvas;
@@ -6013,53 +6808,527 @@ export class StudioEngine {
     }
   }
 
-  private startSelectGesture(e: PointerEvent, pt: Point) {
-    if (this.selection && this.isPointSelected(pt)) {
-      const frame = this.getActiveFrame();
-      const layer = this.getActiveLayer(frame);
-      if (!layer) return;
-      if (layer.locked) {
-        this.callbacks.onToast?.('This layer is locked. Unlock it to move pixels.', 'info');
+  /** Screen-constant positions for the selection frame's rotate handle and edge grips. */
+  private transformHandleGeometry(quad: Point[], scale: number) {
+    const center = quadCenter(quad);
+    const topMid = quadMid(quad[0], quad[1]);
+    const edges = [quadMid(quad[0], quad[1]), quadMid(quad[1], quad[2]), quadMid(quad[2], quad[3]), quadMid(quad[3], quad[0])];
+    let nx = topMid.x - center.x;
+    let ny = topMid.y - center.y;
+    const nl = Math.hypot(nx, ny) || 1;
+    nx /= nl;
+    ny /= nl;
+    const off = 32 / Math.max(0.05, scale);
+    const rotate = { x: topMid.x + nx * off, y: topMid.y + ny * off };
+    return { center, topMid, edges, rotate };
+  }
+
+  private hitTestTransformHandles(
+    pt: Point,
+    pointerType: string,
+  ): { mode: 'scale' | 'rotate' | 'perspective'; handle: number } | null {
+    if (!this.selection) return null;
+    const quad = this.getSelectionQuad();
+    if (!quad) return null;
+    const scale = Math.max(0.05, this.view.scale || 1);
+    const geo = this.transformHandleGeometry(quad, scale);
+    const hitR = (pointerType === 'touch' ? 22 : 13) / scale;
+    if (distPoints(pt, geo.rotate) <= hitR * 1.05) return { mode: 'rotate', handle: -1 };
+    if (this.transformMode === 'perspective') {
+      for (let k = 0; k < 4; k++) {
+        if (distPoints(pt, quad[k]) <= hitR) return { mode: 'perspective', handle: k };
+      }
+      return null;
+    }
+    for (let k = 0; k < 4; k++) {
+      if (distPoints(pt, quad[k]) <= hitR) return { mode: 'scale', handle: k };
+    }
+    for (let e = 0; e < 4; e++) {
+      if (distPoints(pt, geo.edges[e]) <= hitR * 0.85) return { mode: 'scale', handle: 4 + e };
+    }
+    return null;
+  }
+
+  /** Cut the selected pixels into a floating canvas and prepare a transform session. */
+  private liftSelectionForTransform(): SelectionTransformBase | null {
+    if (!this.selection) return null;
+    const baseQuad = this.getSelectionQuad();
+    if (!baseQuad || !quadIsConvex(baseQuad)) return null;
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) {
+      this.toastFolderSelected();
+      return null;
+    }
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked. Unlock it to move or transform pixels.', 'info');
+      return null;
+    }
+    const sr = rectFromSel(this.selection, this.width, this.height);
+    if (sr.w <= 0 || sr.h <= 0) return null;
+    const previousSel = this.captureSelectionState();
+    const prev = this.snapshot();
+    const original = layer.canvas;
+    const working = cloneCanvas(original);
+    layer.canvas = working;
+    const plainRect = !this.selectionPath && !this.selectionMaskCanvas;
+    const baseMask = plainRect ? null : this.selectionMaskCanvas;
+    const basePoints = plainRect ? null : this.selectionPoints ? this.selectionPoints.map((p) => ({ ...p })) : cloneQuad(baseQuad);
+    const floatCanvas = makeCanvas(Math.max(1, sr.w), Math.max(1, sr.h));
+    const fctx = floatCanvas.getContext('2d')!;
+    if (baseMask) {
+      // Cut pixels through the freehand/polygon mask instead of the bounding box.
+      fctx.drawImage(original, -sr.x, -sr.y);
+      fctx.globalCompositeOperation = 'destination-in';
+      fctx.drawImage(baseMask, 0, 0);
+      fctx.globalCompositeOperation = 'source-over';
+    } else {
+      fctx.drawImage(original, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+    }
+    return {
+      prev,
+      previousSel,
+      frame,
+      layer,
+      original,
+      working,
+      floatCanvas,
+      baseRect: sr,
+      baseSel: { ...this.selection },
+      baseQuad,
+      basePoints,
+      baseMask,
+      plainRect,
+    };
+  }
+
+  private beginSelectionTransform(e: PointerEvent, pt: Point, mode: SelectTransformGesture['mode'], handle: number) {
+    const base = this.liftSelectionForTransform();
+    if (!base) return;
+    const center = quadCenter(base.baseQuad);
+    this.gesture = {
+      kind: 'select-transform',
+      pointerId: e.pointerId,
+      ...base,
+      mode,
+      handle,
+      start: { ...pt },
+      startAngle: Math.atan2(pt.y - center.y, pt.x - center.x),
+      center,
+      moved: false,
+      quad: cloneQuad(base.baseQuad),
+      affine: null,
+      homography: null,
+    };
+    this.updateCursor();
+  }
+
+  private updateSelectionFromTransform(
+    base: SelectionTransformBase,
+    quad: Point[],
+    affine: Affine | null,
+    homography: number[] | null,
+    pureMove: { dx: number; dy: number } | null,
+  ) {
+    if (base.plainRect && pureMove) {
+      this.selection = { ...base.baseSel, x: base.baseSel.x + pureMove.dx, y: base.baseSel.y + pureMove.dy };
+      this.selectionQuad = cloneQuad(quad);
+      return;
+    }
+    if (base.plainRect && affine && !homography) {
+      // A scale that keeps the rectangle axis-aligned stays a plain rect selection.
+      const q = quad;
+      const axisAligned =
+        Math.abs(q[0].y - q[1].y) < 0.001 &&
+        Math.abs(q[2].y - q[3].y) < 0.001 &&
+        Math.abs(q[0].x - q[3].x) < 0.001 &&
+        Math.abs(q[1].x - q[2].x) < 0.001;
+      if (axisAligned) {
+        const xs = q.map((p) => p.x);
+        const ys = q.map((p) => p.y);
+        const x = Math.min(...xs);
+        const y = Math.min(...ys);
+        this.selection = { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+        this.selectionQuad = cloneQuad(q);
         return;
       }
-      const sr = rectFromSel(this.selection, this.width, this.height);
-      const prev = this.snapshot();
-      const original = layer.canvas;
-      const working = cloneCanvas(original);
-      layer.canvas = working;
-      const lasso = !!this.selectionPath;
-      const basePoints = lasso && this.selectionPoints ? this.selectionPoints.map((p) => ({ ...p })) : null;
-      const baseMask = lasso ? this.selectionMaskCanvas : null;
-      const floatCanvas = makeCanvas(Math.max(1, sr.w), Math.max(1, sr.h));
-      if (sr.w > 0 && sr.h > 0) {
-        const fctx = floatCanvas.getContext('2d')!;
-        if (lasso && baseMask) {
-          // Cut pixels through the freehand mask instead of the bounding box.
-          fctx.drawImage(original, -sr.x, -sr.y);
-          fctx.globalCompositeOperation = 'destination-in';
-          fctx.drawImage(baseMask, 0, 0);
-          fctx.globalCompositeOperation = 'source-over';
+    }
+    const srcPts = base.basePoints ?? cloneQuad(base.baseQuad);
+    const mapPt = (p: Point) => (homography ? applyHomography(homography, p) : applyAffine(affine!, p));
+    const pts = srcPts.map(mapPt);
+    this.setLassoSelection(pts, quad);
+  }
+
+  private applyTransformInput(g: SelectTransformGesture, pt: Point, shiftKey: boolean) {
+    const bq = g.baseQuad;
+    let quad: Point[] | null = null;
+    let affine: Affine | null = null;
+    let homography: number[] | null = null;
+    let pureMove: { dx: number; dy: number } | null = null;
+    if (g.mode === 'move') {
+      const dx = Math.round(pt.x - g.start.x);
+      const dy = Math.round(pt.y - g.start.y);
+      affine = [1, 0, 0, 1, dx, dy];
+      quad = bq.map((p) => applyAffine(affine!, p));
+      pureMove = { dx, dy };
+      g.moved = dx !== 0 || dy !== 0;
+    } else if (g.mode === 'rotate') {
+      let delta = Math.atan2(pt.y - g.center.y, pt.x - g.center.x) - g.startAngle;
+      delta = Math.atan2(Math.sin(delta), Math.cos(delta));
+      if (shiftKey) {
+        const step = Math.PI / 12;
+        delta = Math.round(delta / step) * step;
+      }
+      affine = rotationAffine(g.center, delta);
+      quad = bq.map((p) => applyAffine(affine!, p));
+      g.moved = Math.abs(delta) > 0.0015;
+    } else if (g.mode === 'perspective') {
+      const k = clamp(Math.round(g.handle), 0, 3);
+      const nextQuad = cloneQuad(bq);
+      nextQuad[k] = { x: pt.x, y: pt.y };
+      if (!quadIsConvex(nextQuad)) return;
+      const H = solveHomography(bq, nextQuad);
+      if (!H) return;
+      quad = nextQuad;
+      homography = H;
+      g.moved = quadChanged(bq, quad);
+    } else {
+      const handle = clamp(Math.round(g.handle), 0, 7);
+      const minFactor = 0.04;
+      const maxFactor = 60;
+      if (handle < 4) {
+        // Corner grip: scale both axes around the opposite corner (Shift = uniform).
+        const k = handle;
+        const anchor = bq[(k + 2) % 4];
+        const adjA = bq[(k + 1) % 4];
+        const adjB = bq[(k + 3) % 4];
+        const u = { x: adjA.x - anchor.x, y: adjA.y - anchor.y };
+        const v = { x: adjB.x - anchor.x, y: adjB.y - anchor.y };
+        const desired = { x: pt.x - anchor.x, y: pt.y - anchor.y };
+        const uu = u.x * u.x + u.y * u.y;
+        const vv = v.x * v.x + v.y * v.y;
+        if (uu < 1e-6 || vv < 1e-6) return;
+        let su = (desired.x * u.x + desired.y * u.y) / uu;
+        let sv = (desired.x * v.x + desired.y * v.y) / vv;
+        if (shiftKey) {
+          const diag = { x: u.x + v.x, y: u.y + v.y };
+          const dd = diag.x * diag.x + diag.y * diag.y;
+          const s = dd > 1e-6 ? (desired.x * diag.x + desired.y * diag.y) / dd : (su + sv) / 2;
+          su = s;
+          sv = s;
+        }
+        su = clamp(su, minFactor, maxFactor);
+        sv = clamp(sv, minFactor, maxFactor);
+        affine = affineFromOriginBasis(anchor, u, v, { x: u.x * su, y: u.y * su }, { x: v.x * sv, y: v.y * sv });
+      } else {
+        // Edge grip: scale one axis while the opposite edge stays fixed.
+        const e = handle - 4;
+        const pairs: [number, number, number, number][] = [
+          [0, 1, 3, 2], // top edge, anchored by bottom
+          [1, 2, 0, 3], // right edge, anchored by left
+          [2, 3, 1, 0], // bottom edge, anchored by top
+          [3, 0, 2, 1], // left edge, anchored by right
+        ];
+        const [a, b, c, d] = pairs[e];
+        const anchorMid = quadMid(bq[c], bq[d]);
+        const moveMid = quadMid(bq[a], bq[b]);
+        const U = { x: bq[d].x - bq[c].x, y: bq[d].y - bq[c].y };
+        const V = { x: moveMid.x - anchorMid.x, y: moveMid.y - anchorMid.y };
+        const vv = V.x * V.x + V.y * V.y;
+        if (vv < 1e-6) return;
+        const desired = { x: pt.x - anchorMid.x, y: pt.y - anchorMid.y };
+        const factor = clamp((desired.x * V.x + desired.y * V.y) / vv, minFactor, maxFactor);
+        affine = affineFromOriginBasis(anchorMid, U, V, U, { x: V.x * factor, y: V.y * factor });
+      }
+      quad = bq.map((p) => applyAffine(affine!, p));
+      g.moved = quadChanged(bq, quad);
+    }
+    if (!quad) return;
+    g.quad = quad;
+    g.affine = affine;
+    g.homography = homography;
+    this.updateSelectionFromTransform(g, quad, affine, homography, pureMove);
+    this.renderTransform(g, false);
+    this.requestRender();
+  }
+
+  private renderTransform(
+    base: SelectionTransformBase & { quad: Point[]; affine: Affine | null; homography: number[] | null },
+    exact: boolean,
+  ) {
+    const wctx = base.working.getContext('2d')!;
+    const W = this.width;
+    const H = this.height;
+    const sr = base.baseRect;
+    wctx.save();
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    wctx.globalAlpha = 1;
+    wctx.globalCompositeOperation = 'source-over';
+    wctx.filter = 'none';
+    wctx.shadowBlur = 0;
+    wctx.clearRect(0, 0, W, H);
+    wctx.drawImage(base.original, 0, 0);
+    if (base.baseMask) {
+      wctx.globalCompositeOperation = 'destination-out';
+      wctx.drawImage(base.baseMask, sr.x, sr.y);
+      wctx.globalCompositeOperation = 'source-over';
+    } else {
+      wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
+    }
+    if (base.homography) {
+      if (exact) this.warpHomographyExact(wctx, base, base.homography);
+      else this.warpHomographyMesh(wctx, base, base.homography);
+    } else if (base.affine) {
+      const a = base.affine;
+      wctx.save();
+      wctx.imageSmoothingEnabled = true;
+      wctx.imageSmoothingQuality = 'high';
+      wctx.transform(a[0], a[1], a[2], a[3], a[4], a[5]);
+      wctx.drawImage(base.floatCanvas, sr.x, sr.y);
+      wctx.restore();
+    }
+    wctx.restore();
+  }
+
+  /** Fast textured-triangle mesh preview for a perspective quadrant drag. */
+  private warpHomographyMesh(wctx: CanvasRenderingContext2D, base: SelectionTransformBase, H: number[]) {
+    const sr = base.baseRect;
+    if (sr.w <= 0 || sr.h <= 0) return;
+    const tex = base.floatCanvas;
+    const N = 14;
+    const grid: Point[][] = [];
+    for (let j = 0; j <= N; j++) {
+      const row: Point[] = [];
+      for (let i = 0; i <= N; i++) {
+        row.push(applyHomography(H, { x: sr.x + (sr.w * i) / N, y: sr.y + (sr.h * j) / N }));
+      }
+      grid.push(row);
+    }
+    const drawTri = (s0: Point, s1: Point, s2: Point, d0: Point, d1: Point, d2: Point) => {
+      const ux = s1.x - s0.x;
+      const uy = s1.y - s0.y;
+      const vx = s2.x - s0.x;
+      const vy = s2.y - s0.y;
+      const det = ux * vy - uy * vx;
+      if (Math.abs(det) < 1e-9) return;
+      // Slightly inflate the clip triangle around its centroid to hide hairline seams.
+      const cx = (d0.x + d1.x + d2.x) / 3;
+      const cy = (d0.y + d1.y + d2.y) / 3;
+      const inflate = (p: Point) => ({ x: cx + (p.x - cx) * 1.015, y: cy + (p.y - cy) * 1.015 });
+      const c0 = inflate(d0);
+      const c1 = inflate(d1);
+      const c2 = inflate(d2);
+      const Ux = d1.x - d0.x;
+      const Uy = d1.y - d0.y;
+      const Vx = d2.x - d0.x;
+      const Vy = d2.y - d0.y;
+      const m00 = (Ux * vy - Vx * uy) / det;
+      const m01 = (-Ux * vx + Vx * ux) / det;
+      const m10 = (Uy * vy - Vy * uy) / det;
+      const m11 = (-Uy * vx + Vy * ux) / det;
+      const e = d0.x - (m00 * s0.x + m01 * s0.y);
+      const f = d0.y - (m10 * s0.x + m11 * s0.y);
+      wctx.save();
+      wctx.beginPath();
+      wctx.moveTo(c0.x, c0.y);
+      wctx.lineTo(c1.x, c1.y);
+      wctx.lineTo(c2.x, c2.y);
+      wctx.closePath();
+      wctx.clip();
+      wctx.transform(m00, m10, m01, m11, e, f);
+      wctx.drawImage(tex, sr.x, sr.y);
+      wctx.restore();
+    };
+    wctx.save();
+    wctx.imageSmoothingEnabled = true;
+    wctx.imageSmoothingQuality = 'high';
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const sx0 = sr.x + (sr.w * i) / N;
+        const sx1 = sr.x + (sr.w * (i + 1)) / N;
+        const sy0 = sr.y + (sr.h * j) / N;
+        const sy1 = sr.y + (sr.h * (j + 1)) / N;
+        const s00 = { x: sx0, y: sy0 };
+        const s10 = { x: sx1, y: sy0 };
+        const s01 = { x: sx0, y: sy1 };
+        const s11 = { x: sx1, y: sy1 };
+        const d00 = grid[j][i];
+        const d10 = grid[j][i + 1];
+        const d01 = grid[j + 1][i];
+        const d11 = grid[j + 1][i + 1];
+        drawTri(s00, s10, s11, d00, d10, d11);
+        drawTri(s00, s11, s01, d00, d11, d01);
+      }
+    }
+    wctx.restore();
+  }
+
+  /** Pixel-exact inverse-homography resample used when a perspective drag commits. */
+  private warpHomographyExact(
+    wctx: CanvasRenderingContext2D,
+    base: SelectionTransformBase & { quad: Point[] },
+    H: number[],
+  ) {
+    const Hinv = solveHomography(base.quad, base.baseQuad);
+    const sr = base.baseRect;
+    if (!Hinv || sr.w <= 0 || sr.h <= 0) {
+      this.warpHomographyMesh(wctx, base, H);
+      return;
+    }
+    const W = this.width;
+    const Hh = this.height;
+    const srcCorners = [
+      { x: sr.x, y: sr.y },
+      { x: sr.x + sr.w, y: sr.y },
+      { x: sr.x + sr.w, y: sr.y + sr.h },
+      { x: sr.x, y: sr.y + sr.h },
+    ];
+    const projected = srcCorners.map((p) => applyHomography(H, p));
+    if (projected.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y))) {
+      this.warpHomographyMesh(wctx, base, H);
+      return;
+    }
+    const x0 = clamp(Math.floor(Math.min(...projected.map((p) => p.x))) - 1, 0, W);
+    const y0 = clamp(Math.floor(Math.min(...projected.map((p) => p.y))) - 1, 0, Hh);
+    const x1 = clamp(Math.ceil(Math.max(...projected.map((p) => p.x))) + 1, 0, W);
+    const y1 = clamp(Math.ceil(Math.max(...projected.map((p) => p.y))) + 1, 0, Hh);
+    const bw = x1 - x0;
+    const bh = y1 - y0;
+    if (bw <= 0 || bh <= 0) return;
+    const bg = wctx.getImageData(x0, y0, bw, bh);
+    const out = bg.data;
+    const tw = base.floatCanvas.width;
+    const th = base.floatCanvas.height;
+    const tex = base.floatCanvas.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, tw, th).data;
+    for (let py = 0; py < bh; py++) {
+      const docY = y0 + py + 0.5;
+      for (let px = 0; px < bw; px++) {
+        const docX = x0 + px + 0.5;
+        const sp = applyHomography(Hinv, { x: docX, y: docY });
+        const u = sp.x - sr.x;
+        const v = sp.y - sr.y;
+        if (u < -0.5 || v < -0.5 || u > tw + 0.5 || v > th + 0.5) continue;
+        const fx = u - 0.5;
+        const fy = v - 0.5;
+        const ix = Math.floor(fx);
+        const iy = Math.floor(fy);
+        const tx = fx - ix;
+        const ty = fy - iy;
+        // Bilinear premultiplied sample; out-of-texture neighbours stay transparent.
+        let pr = 0;
+        let pg = 0;
+        let pb = 0;
+        let pa = 0;
+        for (let nj = 0; nj <= 1; nj++) {
+          const sy = iy + nj;
+          if (sy < 0 || sy >= th) continue;
+          const wy = nj === 0 ? 1 - ty : ty;
+          for (let ni = 0; ni <= 1; ni++) {
+            const sx = ix + ni;
+            if (sx < 0 || sx >= tw) continue;
+            const wx = ni === 0 ? 1 - tx : tx;
+            const wgt = wx * wy;
+            if (wgt <= 0) continue;
+            const ti = (sy * tw + sx) * 4;
+            const a = (tex[ti + 3] / 255) * wgt;
+            pr += (tex[ti] / 255) * a;
+            pg += (tex[ti + 1] / 255) * a;
+            pb += (tex[ti + 2] / 255) * a;
+            pa += a;
+          }
+        }
+        if (pa <= 0.0001) continue;
+        const di = (py * bw + px) * 4;
+        const da = out[di + 3] / 255;
+        if (da <= 0.0001) {
+          out[di] = clamp((pr / pa) * 255, 0, 255);
+          out[di + 1] = clamp((pg / pa) * 255, 0, 255);
+          out[di + 2] = clamp((pb / pa) * 255, 0, 255);
+          out[di + 3] = clamp(pa * 255, 0, 255);
         } else {
-          fctx.drawImage(original, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+          const dr = (out[di] / 255) * da;
+          const dg = (out[di + 1] / 255) * da;
+          const db = (out[di + 2] / 255) * da;
+          const oa = pa + da * (1 - pa);
+          out[di] = clamp(((pr + dr * (1 - pa)) / oa) * 255, 0, 255);
+          out[di + 1] = clamp(((pg + dg * (1 - pa)) / oa) * 255, 0, 255);
+          out[di + 2] = clamp(((pb + db * (1 - pa)) / oa) * 255, 0, 255);
+          out[di + 3] = clamp(oa * 255, 0, 255);
         }
       }
-      this.gesture = {
-        kind: 'select-move',
-        pointerId: e.pointerId,
-        prev,
-        frame,
-        layer,
-        original,
-        working,
-        floatCanvas,
-        baseSel: { ...this.selection },
-        start: { ...pt },
-        moved: false,
-        lasso,
-        basePoints,
-        baseMask,
-      };
-      return;
+    }
+    wctx.putImageData(bg, x0, y0);
+  }
+
+  private runSelectionTransform(
+    label: string,
+    build: (base: SelectionTransformBase) => { quad: Point[]; affine: Affine; homography: number[] | null } | null,
+  ): boolean {
+    if (this.gesture) return false;
+    if (!this.selection) {
+      this.callbacks.onToast?.('Select an area first (M).', 'info');
+      return false;
+    }
+    this.closePendingBeforeAction();
+    this.stopPlaybackInternal();
+    const base = this.liftSelectionForTransform();
+    if (!base) return false;
+    const next = build(base);
+    if (!next) {
+      base.layer.canvas = base.original;
+      this.requestRender();
+      return false;
+    }
+    const state = { ...base, ...next };
+    this.updateSelectionFromTransform(base, next.quad, next.affine, next.homography, null);
+    this.renderTransform(state, true);
+    this.antsStart = performance.now();
+    this.pushHistory(label, base.prev, 0);
+    return true;
+  }
+
+  /** Rotate the active selection contents by a fixed angle around the frame centre. */
+  rotateSelection(degrees: number): boolean {
+    const deg = Number.isFinite(degrees) ? degrees : 0;
+    if (Math.abs(deg) < 0.01) return false;
+    return this.runSelectionTransform('Rotate selection', (base) => {
+      const center = quadCenter(base.baseQuad);
+      const affine = rotationAffine(center, (deg * Math.PI) / 180);
+      return { quad: base.baseQuad.map((p) => applyAffine(affine, p)), affine, homography: null };
+    });
+  }
+
+  scaleSelection(factor: number, axis: 'both' | 'x' | 'y' = 'both'): boolean {
+    const f = clamp(Number.isFinite(factor) ? factor : 1, 0.04, 60);
+    if (Math.abs(f - 1) < 0.001) return false;
+    const sx = axis === 'y' ? 1 : f;
+    const sy = axis === 'x' ? 1 : f;
+    return this.runSelectionTransform('Scale selection', (base) => {
+      const center = quadCenter(base.baseQuad);
+      const affine: Affine = [sx, 0, 0, sy, center.x - sx * center.x, center.y - sy * center.y];
+      return { quad: base.baseQuad.map((p) => applyAffine(affine, p)), affine, homography: null };
+    });
+  }
+
+  flipSelection(axis: 'horizontal' | 'vertical'): boolean {
+    return this.runSelectionTransform('Flip selection', (base) => {
+      const center = quadCenter(base.baseQuad);
+      const affine: Affine = axis === 'horizontal' ? [-1, 0, 0, 1, 2 * center.x, 0] : [1, 0, 0, -1, 0, 2 * center.y];
+      return { quad: base.baseQuad.map((p) => applyAffine(affine, p)), affine, homography: null };
+    });
+  }
+
+  private startSelectGesture(e: PointerEvent, pt: Point) {
+    if (this.selection) {
+      const hit = this.hitTestTransformHandles(pt, e.pointerType);
+      if (hit) {
+        this.beginSelectionTransform(e, pt, hit.mode, hit.handle);
+        return;
+      }
+      if (this.isPointSelected(pt)) {
+        this.beginSelectionTransform(e, pt, 'move', -1);
+        return;
+      }
     }
     // Start a new rectangle or freehand lasso selection.
     const previous = this.captureSelectionState();
@@ -6076,30 +7345,6 @@ export class StudioEngine {
       previous,
     };
     this.requestRender();
-  }
-
-  private redrawSelectionMove(g: SelectMoveGesture, nx: number, ny: number) {
-    const wctx = g.working.getContext('2d')!;
-    const sr = rectFromSel(g.baseSel, this.width, this.height);
-    wctx.save();
-    wctx.setTransform(1, 0, 0, 1, 0, 0);
-    wctx.globalAlpha = 1;
-    wctx.globalCompositeOperation = 'source-over';
-    wctx.clearRect(0, 0, this.width, this.height);
-    wctx.drawImage(g.original, 0, 0);
-    if (g.lasso && g.baseMask) {
-      // Lift only the selected freehand pixels, then drop them at the new offset.
-      const dx = Math.round(nx - g.baseSel.x);
-      const dy = Math.round(ny - g.baseSel.y);
-      wctx.globalCompositeOperation = 'destination-out';
-      wctx.drawImage(g.baseMask, sr.x, sr.y);
-      wctx.globalCompositeOperation = 'source-over';
-      wctx.drawImage(g.floatCanvas, sr.x + dx, sr.y + dy);
-    } else {
-      wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
-      wctx.drawImage(g.floatCanvas, nx, ny);
-    }
-    wctx.restore();
   }
 
   deselect() {
@@ -6339,25 +7584,10 @@ export class StudioEngine {
     const prev = this.snapshot();
     const working = cloneCanvas(layer.canvas);
     const ctx = working.getContext('2d')!;
-    ctx.save();
-    ctx.font = `${opts.italic ? 'italic ' : ''}${opts.bold ? '700' : '500'} ${opts.fontSize}px "${opts.fontFamily}", "Manrope Variable", sans-serif`;
-    ctx.textAlign = opts.align;
-    ctx.textBaseline = 'middle';
-    ctx.lineJoin = 'round';
-    const lines = opts.text.split('\n');
-    const lineHeight = opts.fontSize * 1.22;
-    const startY = opts.y - ((lines.length - 1) * lineHeight) / 2;
-    lines.forEach((line, i) => {
-      const y = startY + i * lineHeight;
-      if (opts.outline) {
-        ctx.strokeStyle = colorToCss(this.secondary, 1);
-        ctx.lineWidth = Math.max(2, opts.fontSize * 0.07);
-        ctx.strokeText(line, opts.x, y);
-      }
-      ctx.fillStyle = colorToCss(opts.color, 1);
-      ctx.fillText(line, opts.x, y);
+    renderTextBlock(ctx, {
+      ...opts,
+      strokeColor: opts.strokeColor ?? this.secondary,
     });
-    ctx.restore();
     layer.canvas = working;
     this.pushHistory('Add text', prev, 0);
   }

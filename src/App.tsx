@@ -41,6 +41,8 @@ function adjustBrushSize(dir: 1 | -1) {
     st.setSmudge({ size: Math.min(240, Math.max(4, st.smudge.size + dir * Math.max(1, Math.round(st.smudge.size * 0.15)))) });
   } else if (st.activeTool === 'blur') {
     st.setBlur({ size: Math.min(240, Math.max(4, st.blur.size + dir * Math.max(1, Math.round(st.blur.size * 0.15)))) });
+  } else if (st.activeTool === 'liquify') {
+    st.setLiquify({ size: Math.min(240, Math.max(8, st.liquify.size + dir * Math.max(1, Math.round(st.liquify.size * 0.15)))) });
   } else {
     st.setBrush({ size: Math.min(320, Math.max(1, st.brush.size + dir * Math.max(1, Math.round(st.brush.size * 0.15)))) });
   }
@@ -56,7 +58,9 @@ export default function App() {
   const eraser = useStudio((s) => s.eraser);
   const smudge = useStudio((s) => s.smudge);
   const blur = useStudio((s) => s.blur);
+  const liquify = useStudio((s) => s.liquify);
   const selectMode = useStudio((s) => s.selectMode);
+  const transformMode = useStudio((s) => s.transformMode);
   const touchSettings = useStudio((s) => s.touchSettings);
   const bucket = useStudio((s) => s.bucket);
   const gradient = useStudio((s) => s.gradient);
@@ -77,7 +81,9 @@ export default function App() {
   useEffect(() => engine.setEraser(eraser), [eraser]);
   useEffect(() => engine.setSmudge(smudge), [smudge]);
   useEffect(() => engine.setBlur(blur), [blur]);
+  useEffect(() => engine.setLiquify(liquify), [liquify]);
   useEffect(() => engine.setSelectMode(selectMode), [selectMode]);
+  useEffect(() => engine.setTransformMode(transformMode), [transformMode]);
   useEffect(() => engine.setTouchSettings(touchSettings), [touchSettings]);
   useEffect(() => engine.setBucket(bucket), [bucket]);
   useEffect(() => engine.setGradient(gradient), [gradient]);
@@ -271,8 +277,15 @@ export default function App() {
       const tool = TOOL_BY_KEY[lower];
       if (tool) {
         e.preventDefault();
-        if (tool === 'select') state.setSelectMode('rect');
-        state.setActiveTool(tool);
+        if (lower === 'b') {
+          // One-key Brush button: selects Brush from any other tool, then
+          // pressing the same key again swaps Brush <-> Eraser.
+          if (state.activeTool === 'brush') state.setActiveTool('eraser');
+          else state.setActiveTool('brush');
+        } else {
+          if (tool === 'select') state.setSelectMode('rect');
+          state.setActiveTool(tool);
+        }
         return;
       }
 

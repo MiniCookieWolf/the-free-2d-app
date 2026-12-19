@@ -11,6 +11,7 @@ export const TOOL_SHORT_LABELS: Record<string, string> = {
   eraser: 'Eraser',
   smudge: 'Smudge',
   blur: 'Blur',
+  liquify: 'Liquify',
   bucket: 'Fill',
   gradient: 'Gradient',
   shape: 'Shape',

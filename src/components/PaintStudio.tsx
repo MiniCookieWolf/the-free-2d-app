@@ -9,7 +9,7 @@ import { PaintBottomBar } from './PaintBottomBar';
 import { PaintSheetHost, type SheetId } from './PaintSheets';
 import { PaintSliders } from './PaintSliders';
 import { PaintTopBar } from './PaintTopBar';
-import { ReferenceWindow } from './ReferenceWindow';
+import { ReferenceWindow, type ReferenceItem } from './ReferenceWindow';
 import { TOOLS } from './ToolRail';
 
 /** Landscape tablets and desktop windows get the persistent labelled tool rail. */
@@ -137,8 +137,15 @@ function PaintToolRail({
 export function PaintStudio({ onBack, onImportImage }: { onBack: () => void; onImportImage: () => void }) {
   const [sheet, setSheet] = useState<SheetId>(null);
   const [wide, setWide] = useState(() => typeof window !== 'undefined' && isWideLayout(window.innerWidth, window.innerHeight));
-  const [reference, setReference] = useState<{ id: number; url: string; name: string } | null>(null);
+  const [references, setReferences] = useState<ReferenceItem[]>([]);
+  const [activeRefId, setActiveRefId] = useState<number | null>(null);
+  const [referenceOpen, setReferenceOpen] = useState(false);
+  const mode = useStudio((s) => s.mode);
+  const animationInitialized = useStudio((s) => s.doc?.animationInitialized ?? false);
+  const uiRef = useRef<HTMLDivElement>(null);
   const refInputRef = useRef<HTMLInputElement>(null);
+  const refIdRef = useRef(0);
+  const activeReference = references.find((r) => r.id === activeRefId) ?? null;
   const closeSheet = useCallback(() => setSheet(null), []);
   const toggleSheet = useCallback((id: Exclude<SheetId, null>) => setSheet((prev) => (prev === id ? null : id)), []);
   const switchSheet = useCallback((id: Exclude<SheetId, null>) => setSheet(id), []);
@@ -153,7 +160,16 @@ export function PaintStudio({ onBack, onImportImage }: { onBack: () => void; onI
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        setReference({ id: Date.now(), url: reader.result, name: file.name.replace(/\.[^.]+$/, '') || 'Reference' });
+        // Imported references accumulate in the window so several can be kept
+        // side by side and switched from the reference picker or with prev/next.
+        const item: ReferenceItem = {
+          id: ++refIdRef.current,
+          url: reader.result,
+          name: file.name.replace(/\.[^.]+$/, '') || `Reference ${refIdRef.current}`,
+        };
+        setReferences((prev) => [...prev, item]);
+        setActiveRefId(item.id);
+        setReferenceOpen(true);
       }
     };
     reader.onerror = () => useStudio.getState().pushToast('Could not read that reference image.', 'error');
@@ -173,6 +189,48 @@ export function PaintStudio({ onBack, onImportImage }: { onBack: () => void; onI
     };
   }, []);
 
+  // Measure the floating studio chrome (top bar, tool rail, sliders/bottom bar
+  // and the animation dock) so the full-bleed canvas can sit beneath the
+  // translucent 50% black bars while sheets, grips and the reference window
+  // stay in the visible workspace area.
+  useLayoutEffect(() => {
+    const root = uiRef.current;
+    if (!root) return;
+    const top = root.querySelector<HTMLElement>('.pst-topbar');
+    const bottom = root.querySelector<HTMLElement>('.pst-bottom-chrome');
+    const bottomBar = root.querySelector<HTMLElement>('.pst-bottombar');
+    const rail = root.querySelector<HTMLElement>('.pst-rail');
+    const dock = root.querySelector<HTMLElement>('.bottom-dock');
+    const measure = () => {
+      const topH = top?.offsetHeight ?? 0;
+      const bottomH = bottom?.offsetHeight ?? 0;
+      const bottomBarH = bottomBar?.offsetHeight ?? 0;
+      const railW = rail?.offsetWidth ?? 0;
+      const dockH = dock?.offsetHeight ?? 0;
+      root.style.setProperty('--pst-top-h', `${topH}px`);
+      root.style.setProperty('--pst-bottom-chrome-h', `${bottomH}px`);
+      root.style.setProperty('--pst-bottombar-h', `${bottomBarH}px`);
+      root.style.setProperty('--pst-rail-w', `${railW}px`);
+      root.style.setProperty('--pst-dock-h', `${dockH}px`);
+      root.style.setProperty('--pst-bottom-overlay-h', dockH > 0 ? '0px' : `${bottomH}px`);
+      // With the animation dock open the canvas ends above the dock; otherwise
+      // the canvas runs full-bleed underneath the translucent bottom chrome.
+      root.style.setProperty('--pst-stage-bottom', dockH > 0 ? `${dockH + bottomH}px` : '0px');
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    [top, bottom, bottomBar, rail, dock].forEach((el) => {
+      if (el) ro.observe(el);
+    });
+    window.addEventListener('resize', measure);
+    window.addEventListener('orientationchange', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', measure);
+      window.removeEventListener('orientationchange', measure);
+    };
+  }, [wide, mode, animationInitialized]);
+
   // Esc closes an open floating sheet before global shortcuts (for example a
   // selection deselect) see the key. Capture + stopPropagation keeps one press
   // dedicated to dismissing the sheet.
@@ -189,20 +247,22 @@ export function PaintStudio({ onBack, onImportImage }: { onBack: () => void; onI
   }, [sheet]);
 
   return (
-    <div className={`pst-ui ${wide ? 'is-wide' : ''}`}>
+    <div ref={uiRef} className={`pst-ui ${wide ? 'is-wide' : ''} ${mode === 'animate' ? 'has-dock' : ''}`}>
       <PaintTopBar onImportImage={onImportImage} onOpenNew={openNewArtwork} onOpenReference={openReferencePicker} />
       <div className="pst-workspace">
         {wide && <PaintToolRail sheet={sheet} onOpenSheet={switchSheet} onCloseSheet={closeSheet} />}
         <div className="pst-center">
           <div className="pst-stage">
             <CanvasStage />
-            {reference && (
+            {referenceOpen && activeReference && (
               <ReferenceWindow
-                key={reference.id}
-                imageUrl={reference.url}
-                imageName={reference.name}
+                imageUrl={activeReference.url}
+                imageName={activeReference.name}
+                references={references}
+                activeId={activeReference.id}
+                onSelect={setActiveRefId}
                 onReplace={openReferencePicker}
-                onClose={() => setReference(null)}
+                onClose={() => setReferenceOpen(false)}
               />
             )}
             <PaintSheetHost sheet={sheet} onClose={closeSheet} onOpen={switchSheet} onBack={onBack} onOpenReference={openReferencePicker} />
@@ -210,8 +270,10 @@ export function PaintStudio({ onBack, onImportImage }: { onBack: () => void; onI
           <BottomDock />
         </div>
       </div>
-      <PaintSliders />
-      <PaintBottomBar onOpenSheet={toggleSheet} />
+      <div className="pst-bottom-chrome">
+        <PaintSliders />
+        <PaintBottomBar onOpenSheet={toggleSheet} />
+      </div>
       <input
         ref={refInputRef}
         type="file"
