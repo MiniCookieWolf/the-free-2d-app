@@ -6,6 +6,7 @@ import {
   Clapperboard,
   Copy,
   Download,
+  Droplets,
   Eye,
   EyeOff,
   Film,
@@ -23,6 +24,7 @@ import {
   Save,
   Search,
   Smartphone,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -34,12 +36,15 @@ import {
   BLEND_MODES,
   clamp,
   colorToCss,
+  filterDefaults,
   hexToRgb,
   hsvToRgb,
   rgbToHex,
   rgbToHsv,
   type BlendMode,
   type ColorMixingMode,
+  type FilterId,
+  type FilterParams,
   type MixerSettings,
 } from '../engine/types';
 import { saveCurrentToGallery } from '../galleryService';
@@ -49,7 +54,7 @@ import { APP_VERSION } from '../version';
 import { BrushPreview, ModeSwitch, RangeField, TitleField, TOOL_SHORT_LABELS } from './PaintBits';
 import { TOOLS } from './ToolRail';
 
-export type SheetId = null | 'tools' | 'brush' | 'color' | 'layers' | 'menu' | 'export';
+export type SheetId = null | 'tools' | 'brush' | 'color' | 'layers' | 'menu' | 'export' | 'filters';
 
 const SHEET_TITLES: Record<Exclude<SheetId, null>, string> = {
   tools: 'Tools',
@@ -58,6 +63,7 @@ const SHEET_TITLES: Record<Exclude<SheetId, null>, string> = {
   layers: 'Layer',
   menu: 'Menu',
   export: 'Export',
+  filters: 'Filters & adjustments',
 };
 
 function SheetHead({ title, onClose, sub }: { title: string; onClose: () => void; sub?: string }) {
@@ -115,6 +121,8 @@ function SwitchRow({
 function ToolSheet({ onClose }: { onClose: () => void }) {
   const activeTool = useStudio((s) => s.activeTool);
   const setActiveTool = useStudio((s) => s.setActiveTool);
+  const selectMode = useStudio((s) => s.selectMode);
+  const setSelectMode = useStudio((s) => s.setSelectMode);
   const symmetry = useStudio((s) => s.symmetry);
   const setSymmetry = useStudio((s) => s.setSymmetry);
   return (
@@ -145,6 +153,27 @@ function ToolSheet({ onClose }: { onClose: () => void }) {
           );
         })}
       </div>
+      <div className="pst-sheet-submode">
+        <span className="pst-panel-label">Select shape</span>
+        <div className="pst-seg pst-seg-2" role="group" aria-label="Select shape">
+          {(['rect', 'lasso'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              className={selectMode === mode ? 'is-active' : ''}
+              aria-pressed={selectMode === mode}
+              onClick={() => {
+                setSelectMode(mode);
+                setActiveTool('select');
+                onClose();
+              }}
+              title={mode === 'rect' ? 'Rectangular selection (M)' : 'Freehand lasso selection (L)'}
+            >
+              {mode === 'rect' ? 'Rectangle' : 'Lasso'}
+            </button>
+          ))}
+        </div>
+      </div>
       <button
         type="button"
         role="switch"
@@ -161,7 +190,7 @@ function ToolSheet({ onClose }: { onClose: () => void }) {
           <span />
         </span>
       </button>
-      <p className="pst-sheet-hint">Brush, eraser and smudge sizes are on the bottom sliders. Tap a tool to switch to it.</p>
+      <p className="pst-sheet-hint">Brush, eraser, smudge and blur sizes are on the bottom sliders. Tap a tool to switch to it; switch Select between Rectangle and Lasso here.</p>
     </>
   );
 }
@@ -855,7 +884,7 @@ function LayerAction({
   );
 }
 
-function LayerSheet({ onClose }: { onClose: () => void }) {
+function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exclude<SheetId, null>) => void }) {
   const doc = useStudio((s) => s.doc);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -979,6 +1008,9 @@ function LayerSheet({ onClose }: { onClose: () => void }) {
       </div>
 
       <div className="pst-layer-actions" role="toolbar" aria-label="Layer actions">
+        <LayerAction label="Filters and adjustments" onClick={() => onOpen('filters')}>
+          <Sparkles size={16} />
+        </LayerAction>
         <LayerAction label="Add layer" onClick={() => engine.addLayer()}>
           <Plus size={17} />
         </LayerAction>
@@ -1253,6 +1285,193 @@ function ExportSheet({ onClose }: { onClose: () => void }) {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Filters & adjustments sheet                                        */
+/* ------------------------------------------------------------------ */
+
+interface FilterControlDef {
+  key: keyof FilterParams;
+  label: string;
+  min: number;
+  max: number;
+  step?: number;
+  format: (v: number) => string;
+}
+
+interface FilterDef {
+  id: FilterId;
+  label: string;
+  hint: string;
+  controls: FilterControlDef[];
+}
+
+const signed = (v: number) => `${v > 0 ? '+' : ''}${v}`;
+const percent = (v: number) => `${Math.round(v)}%`;
+
+const FILTER_DEFS: FilterDef[] = [
+  {
+    id: 'blur',
+    label: 'Blur',
+    hint: 'Softens the active layer with a smooth Gaussian-style blur. Raise the radius for a dreamier spread.',
+    controls: [{ key: 'radius', label: 'Radius', min: 0, max: 40, format: (v) => `${v} px` }],
+  },
+  {
+    id: 'sharpen',
+    label: 'Sharpen',
+    hint: 'Boosts edge contrast to crisp up linework and details.',
+    controls: [{ key: 'amount', label: 'Amount', min: 0, max: 100, format: percent }],
+  },
+  {
+    id: 'light',
+    label: 'Brightness',
+    hint: 'Lift or lower brightness and add punch with contrast.',
+    controls: [
+      { key: 'brightness', label: 'Brightness', min: -100, max: 100, format: signed },
+      { key: 'contrast', label: 'Contrast', min: -100, max: 100, format: signed },
+    ],
+  },
+  {
+    id: 'color',
+    label: 'Hue & Saturation',
+    hint: 'Rotate hue and tune saturation and lightness across the layer.',
+    controls: [
+      { key: 'hue', label: 'Hue', min: -180, max: 180, format: (v) => `${signed(v)} deg` },
+      { key: 'saturation', label: 'Saturation', min: -100, max: 100, format: signed },
+      { key: 'lightness', label: 'Lightness', min: -100, max: 100, format: signed },
+    ],
+  },
+  {
+    id: 'posterize',
+    label: 'Posterize',
+    hint: 'Reduces tonal steps for bold cel-style colour bands. Fewer levels means flatter shapes.',
+    controls: [{ key: 'levels', label: 'Levels', min: 2, max: 16, format: (v) => `${v}` }],
+  },
+  {
+    id: 'invert',
+    label: 'Invert',
+    hint: 'Flips colours to their opposite for negatives and experimental palettes.',
+    controls: [{ key: 'amount', label: 'Amount', min: 0, max: 100, format: percent }],
+  },
+  {
+    id: 'grayscale',
+    label: 'Grayscale',
+    hint: 'Converts colour to luminance while keeping transparency untouched.',
+    controls: [{ key: 'amount', label: 'Amount', min: 0, max: 100, format: percent }],
+  },
+  {
+    id: 'sepia',
+    label: 'Sepia',
+    hint: 'Warm, vintage brown toning that blends in gently at lower amounts.',
+    controls: [{ key: 'amount', label: 'Amount', min: 0, max: 100, format: percent }],
+  },
+];
+
+function FilterSheet({ onClose }: { onClose: () => void }) {
+  const doc = useStudio((s) => s.doc);
+  const [filter, setFilter] = useState<FilterId>('blur');
+  const [values, setValues] = useState<Record<FilterId, FilterParams>>(() => {
+    const out = {} as Record<FilterId, FilterParams>;
+    for (const d of FILTER_DEFS) out[d.id] = filterDefaults(d.id);
+    return out;
+  });
+  const def = FILTER_DEFS.find((d) => d.id === filter) ?? FILTER_DEFS[0];
+  const current = values[filter];
+  const active = doc?.layers.find((l) => l.id === doc.activeLayerId) ?? doc?.layers[0] ?? null;
+  const locked = !!active?.locked;
+
+  // Live on-canvas preview of the current filter for the active layer.
+  useEffect(() => {
+    if (locked) {
+      engine.cancelFilterPreview();
+      return;
+    }
+    engine.previewFilter(filter, current);
+  }, [filter, current, locked]);
+
+  // Closing the sheet in any way discards the preview without touching pixels.
+  useEffect(
+    () => () => {
+      engine.cancelFilterPreview();
+    },
+    [],
+  );
+
+  const updateControl = (key: keyof FilterParams, value: number) => {
+    setValues((prev) => ({ ...prev, [filter]: { ...prev[filter], [key]: value } }));
+  };
+
+  const reset = () => {
+    setValues((prev) => ({ ...prev, [filter]: filterDefaults(filter) }));
+  };
+
+  const apply = () => {
+    const ok = engine.applyFilterPreview();
+    if (ok) {
+      useStudio.getState().pushToast(`Applied ${def.label}. Undo with Ctrl+Z if needed.`, 'success');
+      onClose();
+    } else {
+      useStudio.getState().pushToast('Could not apply the filter. Unlock the layer and try again.', 'info');
+    }
+  };
+
+  return (
+    <>
+      <SheetHead
+        title="Filters & adjustments"
+        onClose={onClose}
+        sub={active ? `${active.name} - live preview` : 'No active layer'}
+      />
+      <div className="pst-filter-grid" role="tablist" aria-label="Filters">
+        {FILTER_DEFS.map((f) => (
+          <button
+            key={f.id}
+            type="button"
+            role="tab"
+            aria-selected={filter === f.id}
+            className={`pst-filter-tile ${filter === f.id ? 'is-active' : ''}`}
+            onClick={() => setFilter(f.id)}
+            title={f.hint}
+          >
+            {f.id === 'blur' ? <Droplets size={14} /> : <Sparkles size={14} />}
+            <span>{f.label}</span>
+          </button>
+        ))}
+      </div>
+      <p className="pst-filter-hint">{def.hint}</p>
+      <div className="pst-filter-controls">
+        {locked && <p className="pst-filter-lock">This layer is locked. Unlock it in the Layer sheet to preview and apply filters.</p>}
+        {def.controls.map((c) => (
+          <RangeField
+            key={c.key}
+            label={c.label}
+            value={current[c.key]}
+            min={c.min}
+            max={c.max}
+            step={c.step ?? 1}
+            display={c.format(current[c.key])}
+            disabled={locked}
+            onChange={(v) => updateControl(c.key, v)}
+          />
+        ))}
+      </div>
+      <div className="pst-filter-footer">
+        <button type="button" className="pst-soft-btn pst-filter-reset" onClick={reset} disabled={locked} title="Reset this filter's controls">
+          Reset
+        </button>
+        <span className="pst-filter-foot-hint">Preview is live. Applying adds one undo step.</span>
+        <div className="pst-filter-actions">
+          <button type="button" className="pst-soft-btn pst-filter-cancel" onClick={onClose} title="Discard the preview">
+            Cancel
+          </button>
+          <button type="button" className="pst-primary-btn pst-filter-apply" onClick={apply} disabled={locked} title="Apply to the active layer">
+            <Check size={14} /> Apply filter
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /*  Sheet host                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -1277,9 +1496,10 @@ export function PaintSheetHost({
         {sheet === 'tools' && <ToolSheet onClose={onClose} />}
         {sheet === 'brush' && <BrushSheet onClose={onClose} />}
         {sheet === 'color' && <ColorWheelSheet onClose={onClose} />}
-        {sheet === 'layers' && <LayerSheet onClose={onClose} />}
+        {sheet === 'layers' && <LayerSheet onClose={onClose} onOpen={onOpen} />}
         {sheet === 'menu' && <MenuSheet onClose={onClose} onOpen={onOpen} onBack={onBack} onOpenReference={onOpenReference} />}
         {sheet === 'export' && <ExportSheet onClose={onClose} />}
+        {sheet === 'filters' && <FilterSheet onClose={onClose} />}
       </section>
     </div>
   );

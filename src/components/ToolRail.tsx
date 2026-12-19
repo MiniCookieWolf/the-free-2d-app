@@ -1,6 +1,7 @@
 import {
   Blend,
   Brush,
+  Droplets,
   Eraser,
   Fingerprint,
   Hand,
@@ -30,12 +31,13 @@ export const TOOLS: ToolDef[] = [
   { id: 'brush', label: 'Brush', key: 'B', icon: Brush, group: 0 },
   { id: 'eraser', label: 'Eraser', key: 'E', icon: Eraser, group: 0 },
   { id: 'smudge', label: 'Smudge', key: 'S', icon: Fingerprint, group: 0 },
+  { id: 'blur', label: 'Blur', key: 'K', icon: Droplets, group: 0 },
   { id: 'bucket', label: 'Bucket Fill', key: 'G', icon: PaintBucket, group: 1 },
   { id: 'gradient', label: 'Gradient', key: 'F', icon: Blend, group: 1 },
   { id: 'shape', label: 'Shapes', key: 'U', icon: Shapes, group: 1 },
   { id: 'text', label: 'Text', key: 'T', icon: Type, group: 1 },
   { id: 'eyedropper', label: 'Eyedropper', key: 'I', icon: Pipette, group: 2 },
-  { id: 'select', label: 'Rectangular Select', key: 'M', icon: SquareDashed, group: 2 },
+  { id: 'select', label: 'Select (rectangle or lasso)', key: 'M', icon: SquareDashed, group: 2 },
   { id: 'hand', label: 'Pan', key: 'H', icon: Hand, group: 2 },
   { id: 'zoom', label: 'Zoom (hold Z + drag)', key: '—', icon: ZoomIn, group: 2 },
 ];

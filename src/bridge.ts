@@ -24,6 +24,7 @@ engine.callbacks = {
     const st = useStudio.getState();
     if (tool === 'brush') st.setBrush({ size });
     else if (tool === 'eraser') st.setEraser({ size });
+    else if (tool === 'blur') st.setBlur({ size });
     else st.setSmudge({ size });
   },
 };

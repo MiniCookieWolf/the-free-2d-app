@@ -19,6 +19,19 @@ export const APP_BUILD_DATE = __APP_BUILD_DATE__;
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.5.0',
+    date: '2026-12-19',
+    title: 'Blur brush, freehand lasso, full symmetry modes & live Filter Studio',
+    changes: [
+      'New Blur tool in the drawing group (K): a feathered local blur brush with Thickness and Strength sliders, on-canvas size ring and Ctrl+Alt drag resizing. Each dab softens colours with a real box-blur crop under the footprint instead of smearing paint, respects rectangular and freehand selections, alpha lock and every symmetry mode, and records one undoable, timelapse-aware Blur stroke.',
+      'Freehand lasso selection: switch Select between Rectangle and Lasso from the Selection popover, the Tools sheet or the L shortcut (M returns to rectangle). The marching-ants outline follows your drawn shape; brush, eraser, smudge, blur, shapes, gradients, bucket fill and filters are clipped to the actual outline, including bbox-only pixels. Copy, cut, clear and drag-move operate on precise masked pixels, pasting keeps transparency outside the outline, and a second finger cancels a new lasso drag and restores the previous selection.',
+      'Full symmetry modes: the Ruler & symmetry popover now offers Off, Mirror X, Mirror Y, 4-way mirror and Radial symmetry with 2 to 12 copies. Dashed mirror lines or radial spokes are drawn inside the canvas, and stamps, wet-mixing brushes, smudge, blur, eraser and Shape strokes all follow the active mode. Existing on/off symmetry controls stay compatible and turn Mirror X on when enabling.',
+      'Live Filter Studio: open it with the new FX button in the Layer sheet to preview eight adjustments on the active layer - Blur radius, Sharpen, Brightness & Contrast, Hue/Saturation/Lightness, Posterize levels, Invert, Grayscale and Sepia. The canvas updates live without touching pixels, Cancel or closing discards the preview, and Apply commits one undoable, timelapse-aware Filter history step. Filters respect lasso and rectangular selections and alpha lock, and locked layers show a clear lock note with Apply disabled.',
+      'Layout polish: the tablet/desktop tool rail now fits all 12 labelled tools at 1024x768 with compact 41 px tiles and still collapses extras behind More on shorter screens; the Tools sheet shows 12 tools in its 3-column tablet grid and 2-column phone grid, and the shortcuts sheet documents K, M and L.',
+      'QA coverage adds Suite H (64 checks) for the Blur brush, lasso selection masks and clipboard paths, Mirror Y/4-way/radial symmetry on brushes and shapes, and all Filter Studio preview/cancel/apply/undo flows, alongside updated regression counts.',
+    ],
+  },
+  {
     version: '2.4.0',
     date: '2026-12-19',
     title: 'Tablet tool rail, true real-time blending, shape colors, canvas background & reference window',

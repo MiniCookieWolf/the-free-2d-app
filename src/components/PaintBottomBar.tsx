@@ -8,6 +8,7 @@ function activeSize(state: ReturnType<typeof useStudio.getState>): number {
   const tool = state.activeTool;
   if (tool === 'eraser') return Math.round(state.eraser.size);
   if (tool === 'smudge') return Math.round(state.smudge.size);
+  if (tool === 'blur') return Math.round(state.blur.size);
   if (tool === 'shape') return Math.round(state.shape.strokeWidth);
   if (tool === 'brush') return Math.round(state.brush.size);
   return 0;

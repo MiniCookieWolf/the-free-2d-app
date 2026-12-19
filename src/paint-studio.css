@@ -1100,16 +1100,16 @@ button.pst-switch-row:hover:not(:disabled) {
 }
 
 .pst-rail-tool {
-  flex: 0 0 45px;
-  height: 45px;
-  min-height: 45px;
+  flex: 0 0 41px;
+  height: 41px;
+  min-height: 41px;
   width: 100%;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 1px;
-  padding: 2px 2px 1px;
+  gap: 0;
+  padding: 1px 2px;
   border-radius: 9px;
   color: #bcbcc6;
   border: 1px solid transparent;
@@ -1133,7 +1133,7 @@ button.pst-switch-row:hover:not(:disabled) {
 }
 .pst-rail-tool-label {
   max-width: 100%;
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 650;
   line-height: 1.1;
   letter-spacing: -0.01em;
@@ -3264,5 +3264,191 @@ button.pst-switch-row:hover:not(:disabled) {
   .pst-sheet {
     padding: 8px 10px 9px;
     gap: 7px;
+  }
+}
+
+/* --------------------------------------------------------------------------
+   v2.5 studio additions: Select shape switch, symmetry modes and Filter Studio
+   -------------------------------------------------------------------------- */
+
+.pst-sheet-submode {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+.pst-sheet-submode .pst-panel-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.pst-sheet-submode .pst-seg {
+  flex: 1;
+  min-width: 0;
+}
+
+.pst-seg-5 button {
+  padding: 0 4px;
+  font-size: 10px;
+}
+.pst-symmetry-modes {
+  flex: 0 0 auto;
+}
+.pst-symmetry-axis.is-horizontal {
+  left: 0;
+  right: 0;
+  top: 50%;
+  bottom: auto;
+  width: auto;
+  height: 1px;
+}
+.pst-symmetry-visual[data-mode='quad'] .pst-symmetry-axis:not(.is-horizontal) {
+  background: rgba(255, 255, 255, 0.5);
+}
+
+.pst-sheet-filters {
+  width: min(460px, 100%);
+  margin-left: auto;
+  margin-right: auto;
+}
+.pst-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  flex: 0 0 auto;
+}
+.pst-filter-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 5px 3px;
+  border-radius: 10px;
+  background: #242429;
+  border: 1px solid rgba(255, 255, 255, 0.055);
+  color: #e3e3e9;
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.15;
+  text-align: center;
+}
+.pst-filter-tile svg {
+  color: #aeb0bc;
+  flex: 0 0 auto;
+}
+.pst-filter-tile span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pst-filter-tile:hover {
+  background: #303037;
+  color: #ffffff;
+}
+.pst-filter-tile.is-active {
+  background: #f2f2f4;
+  border-color: #ffffff;
+  color: #151517;
+}
+.pst-filter-tile.is-active svg {
+  color: #151517;
+}
+.pst-filter-hint {
+  margin: 0;
+  min-height: 30px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #a9a9b4;
+  flex: 0 0 auto;
+}
+.pst-filter-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: #1b1b1f;
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  flex: 0 0 auto;
+}
+.pst-filter-lock {
+  margin: 2px 0 4px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #f2c66d;
+}
+.pst-filter-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+.pst-filter-foot-hint {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 9.5px;
+  line-height: 1.35;
+  color: #8f8f9a;
+}
+.pst-filter-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+.pst-filter-footer .pst-primary-btn,
+.pst-filter-footer .pst-soft-btn {
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.pst-filter-footer .pst-primary-btn:disabled,
+.pst-filter-footer .pst-soft-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+.pst-filter-reset {
+  flex: 0 0 auto;
+}
+
+@media (min-width: 700px) and (min-height: 600px) {
+  .pst-sheet-filters {
+    width: min(520px, 100%);
+  }
+  .pst-filter-tile {
+    min-height: 54px;
+    font-size: 10.5px;
+  }
+  .pst-filter-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+}
+
+@media (max-width: 390px) {
+  .pst-filter-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .pst-filter-tile {
+    min-height: 44px;
+    font-size: 9px;
+    padding: 4px 2px;
+  }
+  .pst-filter-foot-hint {
+    display: none;
+  }
+  .pst-filter-actions {
+    flex: 1 1 100%;
+  }
+  .pst-filter-actions > button {
+    flex: 1;
   }
 }

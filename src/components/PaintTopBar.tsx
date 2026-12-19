@@ -156,6 +156,9 @@ function ViewMenuContent() {
 
 function SelectionMenuContent() {
   const doc = useStudio((s) => s.doc);
+  const selectMode = useStudio((s) => s.selectMode);
+  const setSelectMode = useStudio((s) => s.setSelectMode);
+  const setActiveTool = useStudio((s) => s.setActiveTool);
   const hasSel = !!doc?.selectionActive;
   const actions: { label: string; icon: ReactNode; run: () => void; disabled?: boolean }[] = [
     { label: 'Select all', icon: <SquareDashed size={15} />, run: () => engine.selectAll() },
@@ -171,6 +174,35 @@ function SelectionMenuContent() {
         <span>Selection</span>
         <small>{hasSel ? 'Selection active' : 'Nothing selected'}</small>
       </div>
+      <div className="pst-pop-section">
+        <span className="pst-pop-label">Select shape</span>
+        <div className="pst-seg pst-seg-2" role="group" aria-label="Selection shape">
+          <button
+            type="button"
+            className={selectMode === 'rect' ? 'is-active' : ''}
+            aria-pressed={selectMode === 'rect'}
+            onClick={() => {
+              setSelectMode('rect');
+              setActiveTool('select');
+            }}
+            title="Drag a rectangular selection (M)"
+          >
+            Rectangle
+          </button>
+          <button
+            type="button"
+            className={selectMode === 'lasso' ? 'is-active' : ''}
+            aria-pressed={selectMode === 'lasso'}
+            onClick={() => {
+              setSelectMode('lasso');
+              setActiveTool('select');
+            }}
+            title="Draw a freehand lasso selection (L)"
+          >
+            Lasso
+          </button>
+        </div>
+      </div>
       <div className="pst-menu-grid">
         {actions.map((a) => (
           <button key={a.label} type="button" className="pst-menu-tile" onClick={a.run} disabled={a.disabled}>
@@ -179,7 +211,11 @@ function SelectionMenuContent() {
           </button>
         ))}
       </div>
-      <p className="pst-pop-hint">Use the Select tool to drag a rectangle, then drag inside it to move pixels. Painting stays inside the selection.</p>
+      <p className="pst-pop-hint">
+        {selectMode === 'lasso'
+          ? 'Draw around an area with the Select tool to make a freehand selection. Drag inside it to move pixels; painting stays inside the lasso.'
+          : 'Use the Select tool to drag a rectangle, then drag inside it to move pixels. Painting stays inside the selection. Press L for freehand lasso.'}
+      </p>
     </div>
   );
 }
@@ -383,24 +419,39 @@ function ShapeMenuContent({ close }: { close: () => void }) {
   );
 }
 
+const SYMMETRY_MODES: { id: 'off' | 'x' | 'y' | 'quad' | 'radial'; label: string; name: string; hint: string }[] = [
+  { id: 'off', label: 'Off', name: 'Symmetry off', hint: 'Draw freely with no mirrored copies.' },
+  { id: 'x', label: 'Mirror X', name: 'Mirror X', hint: 'Reflect strokes across the vertical centre line.' },
+  { id: 'y', label: 'Mirror Y', name: 'Mirror Y', hint: 'Reflect strokes across the horizontal centre line.' },
+  { id: 'quad', label: '4-way', name: '4-way mirror', hint: 'Mirror across both centre lines for four matching strokes.' },
+  { id: 'radial', label: 'Radial', name: 'Radial symmetry', hint: 'Repeat strokes around the centre in evenly spaced wedges.' },
+];
+
 function SymmetryMenuContent() {
   const symmetry = useStudio((s) => s.symmetry);
+  const symmetryMode = useStudio((s) => s.symmetryMode);
+  const symmetryCount = useStudio((s) => s.symmetryCount);
   const setSymmetry = useStudio((s) => s.setSymmetry);
+  const setSymmetryMode = useStudio((s) => s.setSymmetryMode);
+  const setSymmetryCount = useStudio((s) => s.setSymmetryCount);
+  const active = SYMMETRY_MODES.find((m) => m.id === symmetryMode) ?? SYMMETRY_MODES[0];
+  const summary = active.id === 'radial' ? `Radial ${symmetryCount}-fold` : active.name;
   return (
     <div className="pst-pop-body">
       <div className="pst-pop-heading">
         <span>Ruler &amp; symmetry</span>
-        <small>{symmetry ? 'Mirror X on' : 'Mirror X off'}</small>
+        <small>{symmetry ? summary : 'Symmetry off'}</small>
       </div>
       <div className="pst-symmetry-card">
-        <div className={`pst-symmetry-visual ${symmetry ? 'is-on' : ''}`} aria-hidden="true">
+        <div className={`pst-symmetry-visual ${symmetry ? 'is-on' : ''}`} data-mode={symmetryMode} aria-hidden="true">
           <span className="pst-symmetry-axis" />
+          {symmetryMode === 'y' || symmetryMode === 'quad' ? <span className="pst-symmetry-axis is-horizontal" /> : null}
           <span className="pst-symmetry-mark left" />
           <span className="pst-symmetry-mark right" />
         </div>
         <div className="pst-symmetry-copy">
-          <strong>Mirror X symmetry</strong>
-          <small>Mirror strokes across the vertical centre line of the artwork.</small>
+          <strong>{active.name}</strong>
+          <small>{active.id === 'radial' ? `${symmetryCount} mirrored copies repeat around the canvas centre.` : active.hint}</small>
         </div>
         <button
           type="button"
@@ -409,11 +460,38 @@ function SymmetryMenuContent() {
           aria-label="Mirror X symmetry"
           className={`pst-switch ${symmetry ? 'is-on' : ''}`}
           onClick={() => setSymmetry(!symmetry)}
+          title="Toggle symmetry (turns Mirror X on when enabling)"
         >
           <span />
         </button>
       </div>
-      <p className="pst-pop-hint">Works with Brush, Eraser, Smudge, mixing brushes and Shape strokes. Toggle it at any time without leaving the canvas.</p>
+      <div className="pst-seg pst-seg-5 pst-symmetry-modes" role="group" aria-label="Symmetry type">
+        {SYMMETRY_MODES.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            className={symmetryMode === m.id ? 'is-active' : ''}
+            aria-pressed={symmetryMode === m.id}
+            onClick={() => setSymmetryMode(m.id)}
+            title={m.hint}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+      {symmetryMode === 'radial' && (
+        <RangeField
+          label="Radial copies"
+          value={symmetryCount}
+          min={2}
+          max={12}
+          display={`${symmetryCount}`}
+          onChange={(v) => setSymmetryCount(v)}
+        />
+      )}
+      <p className="pst-pop-hint">
+        Works with Brush, Eraser, Smudge, Blur, mixing brushes and Shape strokes. Dashed guides on the canvas show the active mirror lines or radial spokes.
+      </p>
     </div>
   );
 }

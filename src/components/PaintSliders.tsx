@@ -14,7 +14,7 @@ interface SliderControl {
 }
 
 function buildControls(state: ReturnType<typeof useStudio.getState>): SliderControl[] {
-  const { activeTool, brush, eraser, smudge, shape, gradient, bucket, setBrush, setEraser, setSmudge, setShape, setGradient, setBucket } = state;
+  const { activeTool, brush, eraser, smudge, blur, shape, gradient, bucket, setBrush, setEraser, setSmudge, setBlur, setShape, setGradient, setBucket } = state;
   switch (activeTool) {
     case 'brush':
       return [
@@ -83,6 +83,29 @@ function buildControls(state: ReturnType<typeof useStudio.getState>): SliderCont
           step: 1,
           display: `${Math.round(smudge.strength * 100)}`,
           onChange: (v) => setSmudge({ strength: v / 100 }),
+        },
+      ];
+    case 'blur':
+      return [
+        {
+          id: 'size',
+          label: 'Thickness',
+          value: blur.size,
+          min: 4,
+          max: 240,
+          step: 1,
+          display: `${Math.round(blur.size)}`,
+          onChange: (v) => setBlur({ size: v }),
+        },
+        {
+          id: 'strength',
+          label: 'Strength',
+          value: Math.round(blur.strength * 100),
+          min: 5,
+          max: 100,
+          step: 1,
+          display: `${Math.round(blur.strength * 100)}`,
+          onChange: (v) => setBlur({ strength: v / 100 }),
         },
       ];
     case 'shape':

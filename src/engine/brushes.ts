@@ -7,6 +7,7 @@ import {
   type ColorValue,
   type EraserSettings,
   type MixerSettings,
+  type SymmetryMode,
   type TipType,
 } from './types';
 
@@ -379,6 +380,64 @@ function gradientFor(
  * Draw one brush tip at (x, y) onto a context. The context is expected to be
  * the current stroke buffer and globalAlpha should already include flow.
  */
+/** One copy produced by the active ruler symmetry. */
+export interface SymmetryTransform {
+  /** -1 reflects across the vertical centre line. */
+  mx: 1 | -1;
+  /** -1 reflects across the horizontal centre line. */
+  my: 1 | -1;
+  /** Clockwise rotation around the document centre, in radians. */
+  rotation: number;
+}
+
+/** Ordered list of symmetry copies (the first entry is always the original). */
+export function symmetryTransforms(mode: SymmetryMode, count = 6): SymmetryTransform[] {
+  if (mode === 'x') return [{ mx: 1, my: 1, rotation: 0 }, { mx: -1, my: 1, rotation: 0 }];
+  if (mode === 'y') return [{ mx: 1, my: 1, rotation: 0 }, { mx: 1, my: -1, rotation: 0 }];
+  if (mode === 'quad') {
+    return [
+      { mx: 1, my: 1, rotation: 0 },
+      { mx: -1, my: 1, rotation: 0 },
+      { mx: 1, my: -1, rotation: 0 },
+      { mx: -1, my: -1, rotation: 0 },
+    ];
+  }
+  if (mode === 'radial') {
+    const n = clamp(Math.round(count), 2, 12);
+    return Array.from({ length: n }, (_, i) => ({ mx: 1 as const, my: 1 as const, rotation: (i * Math.PI * 2) / n }));
+  }
+  return [{ mx: 1, my: 1, rotation: 0 }];
+}
+
+/** Map a point through a symmetry transform around the document centre. */
+export function symmetryPoint(
+  t: SymmetryTransform,
+  docWidth: number,
+  docHeight: number,
+  x: number,
+  y: number,
+): { x: number; y: number } {
+  const cx = docWidth / 2;
+  const cy = docHeight / 2;
+  const dx = (x - cx) * t.mx;
+  const dy = (y - cy) * t.my;
+  if (!t.rotation) return { x: cx + dx, y: cy + dy };
+  const c = Math.cos(t.rotation);
+  const s = Math.sin(t.rotation);
+  return { x: cx + dx * c - dy * s, y: cy + dx * s + dy * c };
+}
+
+/** Transform a nib angle so mirrored and radial stamps keep a natural orientation. */
+function symmetryAngle(baseAngle: number, t: SymmetryTransform): number {
+  const c = Math.cos(baseAngle);
+  const s = Math.sin(baseAngle);
+  const mx = c * t.mx;
+  const my = s * t.my;
+  const cr = Math.cos(t.rotation);
+  const sr = Math.sin(t.rotation);
+  return Math.atan2(mx * sr + my * cr, mx * cr - my * sr);
+}
+
 export function drawStamp(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -387,11 +446,13 @@ export function drawStamp(
   color: ColorValue,
   style: StampStyle,
   seed = 0,
+  transform?: SymmetryTransform,
 ) {
   if (r <= 0.05) return;
   const textured = style.texture > 0.001;
   const flat = style.tip === 'flat';
-  const angle = (style.angle * Math.PI) / 180;
+  const baseAngle = (style.angle * Math.PI) / 180;
+  const angle = transform ? symmetryAngle(baseAngle, transform) : baseAngle;
   const flatness = clamp(style.flatness, 0.08, 1);
 
   if (!textured) {
@@ -466,11 +527,13 @@ export function drawStamp(
   ctx.restore();
 }
 
-/** Mirrors a stamp when horizontal symmetry is enabled. */
+/** Draws the original stamp plus every copy required by the active symmetry ruler. */
 export function stampWithSymmetry(
   ctx: CanvasRenderingContext2D,
   docWidth: number,
-  symmetry: boolean,
+  docHeight: number,
+  symmetryMode: SymmetryMode,
+  symmetryCount: number,
   x: number,
   y: number,
   r: number,
@@ -478,8 +541,11 @@ export function stampWithSymmetry(
   style: StampStyle,
   seed: number,
 ) {
-  drawStamp(ctx, x, y, r, color, style, seed);
-  if (symmetry) drawStamp(ctx, docWidth - x, y, r, color, style, seed + 17);
+  const transforms = symmetryTransforms(symmetryMode, symmetryCount);
+  transforms.forEach((t, i) => {
+    const p = i === 0 ? { x, y } : symmetryPoint(t, docWidth, docHeight, x, y);
+    drawStamp(ctx, p.x, p.y, r, color, style, seed + (i === 0 ? 0 : i * 97 + 17), i === 0 ? undefined : t);
+  });
 }
 
 export function styleFromBrush(b: { tip: TipType; hardness: number; texture: number; angle: number; flatness: number; glow: number }): StampStyle {

@@ -2,10 +2,13 @@ import { BLEND_MODES, DEFAULT_BACKGROUND, DEFAULT_SHAPE_SETTINGS, DEFAULT_TOUCH_
 import type {
   BackgroundSettings,
   BlendMode,
+  BlurSettings,
   BrushSettings,
   BucketSettings,
   ColorValue,
   DocInfo,
+  FilterId,
+  FilterParams,
   TouchGestureSettings,
   EraserSettings,
   EyedropperSettings,
@@ -27,9 +30,11 @@ import type {
   ProjectTrackKeyframeData,
   LegacyProjectFileData,
   Rect,
+  SelectionMode,
   TimelineStyle,
   ShapeSettings,
   SmudgeSettings,
+  SymmetryMode,
   TextOptions,
   TimelapseStats,
   ViewInfo,
@@ -44,8 +49,12 @@ import {
   stampWithSymmetry,
   styleFromBrush,
   styleFromEraser,
+  symmetryPoint,
+  symmetryTransforms,
   type StampStyle,
+  type SymmetryTransform,
 } from './brushes';
+import { applyFilter, blurRgba } from './filters';
 import {
   TimelapseRecorder,
   TL_FPS,
@@ -84,6 +93,7 @@ export type ToolId =
   | 'brush'
   | 'eraser'
   | 'smudge'
+  | 'blur'
   | 'bucket'
   | 'gradient'
   | 'shape'
@@ -115,7 +125,7 @@ export interface EngineCallbacks {
   /** Fired after timelapse changes (capture, undo, redo) so a journal can be persisted. */
   onTimelapseUpdated?: () => void;
   /** Alt+Ctrl drag resizes the active brush from the canvas. */
-  onResizeBrush?: (size: number, tool: 'brush' | 'eraser' | 'smudge') => void;
+  onResizeBrush?: (size: number, tool: 'brush' | 'eraser' | 'smudge' | 'blur') => void;
 }
 
 interface InternalLayer {
@@ -283,6 +293,21 @@ interface SmudgeGesture extends GestureBase {
   changed: boolean;
 }
 
+interface BlurGesture extends GestureBase {
+  kind: 'blur';
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  last: Point;
+  carry: number;
+  size: number;
+  strength: number;
+  dabIndex: number;
+  changed: boolean;
+}
+
 interface ShapeGesture extends GestureBase {
   kind: 'shape';
   prev: DocSnapshot;
@@ -311,7 +336,12 @@ interface GradientGesture extends GestureBase {
 
 interface SelectNewGesture extends GestureBase {
   kind: 'select-new';
+  /** Rectangle drag start, or the first point of a freehand lasso. */
   start: Point;
+  lasso: boolean;
+  points: Point[];
+  /** Selection to restore if this new selection gesture is cancelled. */
+  previous: SelectionSnapshot | null;
 }
 
 interface SelectMoveGesture extends GestureBase {
@@ -325,6 +355,19 @@ interface SelectMoveGesture extends GestureBase {
   baseSel: Rect;
   start: Point;
   moved: boolean;
+  lasso: boolean;
+  /** Freehand outline and its bounding-box mask captured when the drag began. */
+  basePoints: Point[] | null;
+  baseMask: HTMLCanvasElement | null;
+}
+
+/** Restorable selection state, including freehand outline and raster mask. */
+interface SelectionSnapshot {
+  rect: Rect | null;
+  points: Point[] | null;
+  path: Path2D | null;
+  mask: Uint8Array | null;
+  maskCanvas: HTMLCanvasElement | null;
 }
 
 interface PanGesture extends GestureBase {
@@ -351,12 +394,13 @@ interface ResizeBrushGesture extends GestureBase {
   kind: 'resize-brush';
   startX: number;
   startSize: number;
-  tool: 'brush' | 'eraser' | 'smudge';
+  tool: 'brush' | 'eraser' | 'smudge' | 'blur';
 }
 
 type Gesture =
   | StrokeGesture
   | SmudgeGesture
+  | BlurGesture
   | ShapeGesture
   | GradientGesture
   | SelectNewGesture
@@ -411,6 +455,17 @@ interface TouchSession {
 
 type ProjectFileAny = ProjectFileData | LegacyProjectFileData
 
+const FILTER_LABELS: Record<FilterId, string> = {
+  blur: 'Blur',
+  sharpen: 'Sharpen',
+  light: 'Brightness & contrast',
+  color: 'Hue & saturation',
+  posterize: 'Posterize',
+  invert: 'Invert',
+  grayscale: 'Grayscale',
+  sepia: 'Sepia',
+};
+
 const MAX_UNDO = 40;
 const MAX_HISTORY_BYTES = 220 * 1024 * 1024;
 const MAX_REDO = 25;
@@ -444,6 +499,28 @@ function rectFromSel(sel: Rect, W: number, H: number): Rect {
 
 function pointInRect(p: Point, r: Rect): boolean {
   return p.x >= r.x && p.y >= r.y && p.x <= r.x + r.w && p.y <= r.y + r.h;
+}
+
+function buildPolygonPath(points: Point[]): Path2D {
+  const path = new Path2D();
+  if (!points.length) return path;
+  path.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) path.lineTo(points[i].x, points[i].y);
+  path.closePath();
+  return path;
+}
+
+/** Even-odd / ray-cast hit test for a freehand lasso outline. */
+function pointInPolygon(points: Point[], p: Point): boolean {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    const a = points[i];
+    const b = points[j];
+    if (a.y > p.y !== b.y > p.y && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y || 1e-9) + a.x) {
+      inside = !inside;
+    }
+  }
+  return inside;
 }
 
 export class StudioEngine {
@@ -482,8 +559,18 @@ export class StudioEngine {
   private captureSeq = 0;
 
   selection: Rect | null = null;
+  /** Freehand lasso outline, when the active selection is not a rectangle. */
+  private selectionPoints: Point[] | null = null;
+  private selectionPath: Path2D | null = null;
+  /** Rasterised selection mask (1 = selected) used by per-pixel tools. */
+  private selectionMask: Uint8Array | null = null;
+  /** Alpha mask cropped to the selection bounding box, used for floating moves. */
+  private selectionMaskCanvas: HTMLCanvasElement | null = null;
   clipboard: { canvas: HTMLCanvasElement } | null = null;
+  /** Boolean "any symmetry enabled" flag kept in sync with the mode for existing callers. */
   symmetry = false;
+  symmetryMode: SymmetryMode = 'off';
+  symmetryCount = 6;
 
   activeTool: ToolId = 'brush';
   brush: BrushSettings = brushFromPreset('ink');
@@ -498,6 +585,8 @@ export class StudioEngine {
     pressureOpacity: false,
   };
   smudge: SmudgeSettings = { size: 42, strength: 0.65 };
+  blur: BlurSettings = { size: 46, strength: 0.65 };
+  selectMode: SelectionMode = 'rect';
   bucket: BucketSettings = { tolerance: 18, contiguous: true };
   gradient: GradientSettings = { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 };
   shape: ShapeSettings = { ...DEFAULT_SHAPE_SETTINGS };
@@ -534,6 +623,14 @@ export class StudioEngine {
   private captureCanvas: HTMLCanvasElement | null = null;
   /** Paint left in the mixing brush between strokes when Auto clean is off. */
   private mixerReservoir: ReservoirPaint | null = null;
+  /** Live filter preview drawn in place of the active layer until applied/cancelled. */
+  private filterPreview: {
+    layerId: string;
+    source: HTMLCanvasElement;
+    result: HTMLCanvasElement;
+    filter: FilterId;
+    params: FilterParams;
+  } | null = null;
 
   private layerThumbCache = new WeakMap<HTMLCanvasElement, string>();
   private frameThumbCache = new Map<string, { sig: string; url: string }>();
@@ -707,9 +804,10 @@ export class StudioEngine {
     this.playMode = 'loop';
     this.onion = { ...DEFAULT_ONION };
     this.background = this.backgroundFromNewProject(background, customColor);
-    this.selection = null;
+    this.clearSelectionState();
     this.clipboard = null;
-    this.symmetry = false;
+    this.resetSymmetryState();
+    this.filterPreview = null;
     this.resetHist('illustrate');
     this.resetHist('animate');
     this.pendingInteraction = null;
@@ -1066,7 +1164,7 @@ export class StudioEngine {
     const prev = this.snapshot();
     if (style === 'layers') this.enterLayerTimelineFromFrames();
     else this.exitLayersToFrames();
-    this.selection = null;
+    this.clearSelectionState();
     this.ghostKey = '';
     this.pushHistory(style === 'layers' ? 'Switch to layer tracks' : 'Switch to frame strip', prev, 0);
   }
@@ -1226,6 +1324,7 @@ export class StudioEngine {
   undo() {
     if (this.gesture) return;
     this.closePendingBeforeAction();
+    this.filterPreview = null;
     const h = this.curHist();
     const entry = h.undo.pop();
     if (!entry) return;
@@ -1244,7 +1343,7 @@ export class StudioEngine {
     }
     if (h.undoBytes < 0) h.undoBytes = 0;
     if (h.redoBytes < 0) h.redoBytes = 0;
-    this.selection = null;
+    this.clearSelectionState();
     this.docVersion++;
     this.ghostKey = '';
     // The timelapse journal follows history: undoing removes this action's capture.
@@ -1256,6 +1355,7 @@ export class StudioEngine {
   redo() {
     if (this.gesture) return;
     this.closePendingBeforeAction();
+    this.filterPreview = null;
     const h = this.curHist();
     const entry = h.redo.pop();
     if (!entry) return;
@@ -1271,7 +1371,7 @@ export class StudioEngine {
     }
     if (h.undoBytes < 0) h.undoBytes = 0;
     if (h.redoBytes < 0) h.redoBytes = 0;
-    this.selection = null;
+    this.clearSelectionState();
     this.docVersion++;
     this.ghostKey = '';
     // Redo restores the capture at its original point in the timeline.
@@ -1428,6 +1528,8 @@ export class StudioEngine {
       redoLabel: h.redo.length ? h.redo[h.redo.length - 1].label : null,
       selectionActive: !!this.selection,
       symmetry: this.symmetry,
+      symmetryMode: this.symmetryMode,
+      symmetryCount: this.symmetryCount,
       undoCount: h.undo.length,
       historyMb: (h.undoBytes + h.redoBytes) / (1024 * 1024),
     };
@@ -1526,32 +1628,63 @@ export class StudioEngine {
     ctx.strokeRect(0, 0, this.width, this.height);
     ctx.restore();
 
-    // symmetry ruler guide
-    if (this.symmetry) {
+    // symmetry ruler guide: mirrors and radial spokes follow the active mode
+    if (this.symmetry && this.symmetryMode !== 'off') {
+      const W = this.width;
+      const H = this.height;
+      const cx = W / 2;
+      const cy = H / 2;
+      const R = Math.hypot(W, H) / 2 + 20 / s;
+      const dash = 7 / (this.view.scale * dpr);
       ctx.save();
+      // Keep guides inside the document plus the same small margin as the old axis guide.
+      ctx.beginPath();
+      ctx.rect(-16 / s, -16 / s, W + 32 / s, H + 32 / s);
+      ctx.clip();
       ctx.strokeStyle = 'rgba(47, 128, 237, 0.75)';
       ctx.lineWidth = 1.25 / s;
-      ctx.setLineDash([7 / (this.view.scale * dpr), 7 / (this.view.scale * dpr)]);
+      ctx.setLineDash([dash, dash]);
       ctx.beginPath();
-      ctx.moveTo(this.width / 2, -16 / s);
-      ctx.lineTo(this.width / 2, this.height + 16 / s);
+      const transforms = symmetryTransforms(this.symmetryMode, this.symmetryCount);
+      const mirrorX = transforms.some((t) => t.mx === -1);
+      const mirrorY = transforms.some((t) => t.my === -1);
+      if (mirrorX) {
+        ctx.moveTo(cx, -16 / s);
+        ctx.lineTo(cx, H + 16 / s);
+      }
+      if (mirrorY) {
+        ctx.moveTo(-16 / s, cy);
+        ctx.lineTo(W + 16 / s, cy);
+      }
+      if (this.symmetryMode === 'radial') {
+        const n = Math.max(2, Math.min(12, Math.round(this.symmetryCount)));
+        for (let k = 0; k < n; k++) {
+          const a = (k * Math.PI * 2) / n;
+          ctx.moveTo(cx - Math.cos(a) * R, cy - Math.sin(a) * R);
+          ctx.lineTo(cx + Math.cos(a) * R, cy + Math.sin(a) * R);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     }
 
-    // marching ants selection
+    // marching ants selection (rectangle or freehand lasso outline)
     if (this.selection) {
       const sel = this.selection;
       const offset = -((performance.now() - this.antsStart) / 45) % 8;
       ctx.save();
       ctx.lineWidth = 1.5 / s;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
       ctx.setLineDash([4 / s, 4 / s]);
       ctx.strokeStyle = 'rgba(0,0,0,0.9)';
       ctx.lineDashOffset = offset / s;
-      ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+      if (this.selectionPath) ctx.stroke(this.selectionPath);
+      else ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
       ctx.strokeStyle = '#ffffff';
       ctx.lineDashOffset = (offset + 4) / s;
-      ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
+      if (this.selectionPath) ctx.stroke(this.selectionPath);
+      else ctx.strokeRect(sel.x, sel.y, sel.w, sel.h);
       ctx.restore();
     }
     void docToPx;
@@ -1625,14 +1758,21 @@ export class StudioEngine {
     };
 
     for (const layer of frame.layers) {
+      // A live Filter Studio preview replaces only the active layer canvas until
+      // the effect is applied or cancelled; thumbnails and saved pixels stay untouched.
+      const livePreview =
+        this.filterPreview && this.filterPreview.layerId === layer.id && this.filterPreview.source === layer.canvas
+          ? this.filterPreview.result
+          : null;
+      const layerCanvas = livePreview ?? layer.canvas;
       if (!layer.clipping) {
         flushGroup();
-        base = layer.visible ? layer.canvas : null;
+        base = layer.visible ? layerCanvas : null;
         if (layer.visible) {
           ctx.save();
           ctx.globalAlpha = clamp(layer.opacity, 0, 1);
           ctx.globalCompositeOperation = layer.blendMode;
-          ctx.drawImage(layer.canvas, 0, 0);
+          ctx.drawImage(layerCanvas, 0, 0);
           ctx.restore();
         }
       } else {
@@ -1649,7 +1789,7 @@ export class StudioEngine {
         gctx.save();
         gctx.globalAlpha = clamp(layer.opacity, 0, 1);
         gctx.globalCompositeOperation = 'source-over';
-        gctx.drawImage(layer.canvas, 0, 0);
+        gctx.drawImage(layerCanvas, 0, 0);
         gctx.restore();
       }
     }
@@ -1832,13 +1972,14 @@ export class StudioEngine {
     this.closePendingBeforeAction();
     this.stopPlaybackInternal();
     this.pendingInteraction = null;
+    this.filterPreview = null;
     this.mode = mode;
     // First visit to Animate: give the timeline its own layer stacks, starting
     // from a copy of the illustration. From then on both workspaces are separate.
     if (mode === 'animate' && !this.animationInitialized) {
       this.initializeAnimationWorkspace(false);
     }
-    this.selection = null;
+    this.clearSelectionState();
     this.docVersion++;
     this.ghostKey = '';
     this.updateCursor();
@@ -1874,6 +2015,16 @@ export class StudioEngine {
     this.requestRender();
   }
 
+  setBlur(b: BlurSettings) {
+    this.blur = { ...b };
+    this.requestRender();
+  }
+
+  setSelectMode(mode: SelectionMode) {
+    this.selectMode = mode === 'lasso' ? 'lasso' : 'rect';
+    this.updateCursor();
+  }
+
   setBucket(b: BucketSettings) {
     this.bucket = { ...b };
   }
@@ -1896,11 +2047,32 @@ export class StudioEngine {
     this.requestRender();
   }
 
+  /** Backwards-compatible on/off toggle: on enables Mirror X when symmetry is off. */
   setSymmetry(on: boolean) {
-    if (this.symmetry === on) return;
-    this.symmetry = on;
+    this.setSymmetryMode(on ? (this.symmetryMode === 'off' ? 'x' : this.symmetryMode) : 'off');
+  }
+
+  setSymmetryMode(mode: SymmetryMode) {
+    const next: SymmetryMode = mode === 'x' || mode === 'y' || mode === 'quad' || mode === 'radial' ? mode : 'off';
+    if (this.symmetryMode === next && this.symmetry === (next !== 'off')) return;
+    this.symmetryMode = next;
+    this.symmetry = next !== 'off';
     this.emitDoc();
     this.requestRender();
+  }
+
+  setSymmetryCount(count: number) {
+    const next = clamp(Math.round(Number.isFinite(count) ? count : 6), 2, 12);
+    if (next === this.symmetryCount) return;
+    this.symmetryCount = next;
+    this.emitDoc();
+    this.requestRender();
+  }
+
+  private resetSymmetryState() {
+    this.symmetry = false;
+    this.symmetryMode = 'off';
+    this.symmetryCount = 6;
   }
 
   setTouchSettings(patch: Partial<TouchGestureSettings>) {
@@ -1949,6 +2121,7 @@ export class StudioEngine {
       case 'brush':
       case 'eraser':
       case 'smudge':
+      case 'blur':
         canvas.style.cursor = 'none';
         break;
       case 'text':
@@ -1971,6 +2144,7 @@ export class StudioEngine {
   getCursorDiameter(): number {
     if (this.activeTool === 'eraser') return this.eraser.size;
     if (this.activeTool === 'smudge') return this.smudge.size;
+    if (this.activeTool === 'blur') return this.blur.size;
     if (this.activeTool === 'brush') return this.brush.size;
     return 0;
   }
@@ -2355,7 +2529,7 @@ export class StudioEngine {
     if (this.playback.playing) this.stopPlaybackInternal();
     if (!this.frames.some((f) => f.id === id) || id === this.activeFrameId) return;
     this.activeFrameId = id;
-    this.selection = null;
+    this.clearSelectionState();
     this.ghostKey = '';
     this.emitDoc();
     this.requestRender();
@@ -2377,7 +2551,7 @@ export class StudioEngine {
       return;
     }
     this.activeColumn = col;
-    this.selection = null;
+    this.clearSelectionState();
     this.ghostKey = '';
     this.emitDoc();
     this.requestRender();
@@ -2393,7 +2567,7 @@ export class StudioEngine {
     if (trackId === this.activeTrackId && col === this.activeColumn && !wasPlaying) return;
     this.activeTrackId = trackId;
     this.activeColumn = col;
-    this.selection = null;
+    this.clearSelectionState();
     this.ghostKey = '';
     this.emitDoc();
     this.requestRender();
@@ -2490,7 +2664,7 @@ export class StudioEngine {
     }
     this.layerFrameCount++;
     this.activeColumn = clamp(pos, 0, this.layerFrameCount - 1);
-    this.selection = null;
+    this.clearSelectionState();
     this.ghostKey = '';
     this.pushHistory('Insert frame', prev, 0);
   }
@@ -2523,7 +2697,7 @@ export class StudioEngine {
     }
     this.layerFrameCount = Math.max(1, this.layerFrameCount - 1);
     this.activeColumn = clamp(this.activeColumn > col ? this.activeColumn - 1 : this.activeColumn, 0, this.layerFrameCount - 1);
-    this.selection = null;
+    this.clearSelectionState();
     this.ghostKey = '';
     this.pushHistory('Delete frame', prev, 0);
   }
@@ -2560,7 +2734,7 @@ export class StudioEngine {
     }
     this.frames.splice(curIdx + 1, 0, frame);
     this.activeFrameId = frame.id;
-    this.selection = null;
+    this.clearSelectionState();
     this.pushHistory(duplicate ? 'Add frame' : 'Add blank frame', prev, duplicate ? 0 : this.layerBytes());
   }
 
@@ -2588,7 +2762,7 @@ export class StudioEngine {
     };
     this.frames.splice(curIdx + 1, 0, frame);
     this.activeFrameId = frame.id;
-    this.selection = null;
+    this.clearSelectionState();
     this.pushHistory('Duplicate frame', prev, 0);
   }
 
@@ -2611,7 +2785,7 @@ export class StudioEngine {
       const next = this.frames[Math.min(idx, this.frames.length - 1)];
       this.activeFrameId = next.id;
     }
-    this.selection = null;
+    this.clearSelectionState();
     this.pushHistory('Delete frame', prev, 0);
   }
 
@@ -2827,9 +3001,14 @@ export class StudioEngine {
     const pt = this.clientToDoc(e.clientX, e.clientY);
 
     // Ctrl/Alt + drag changes the active brush size.
-    if ((e.ctrlKey || e.metaKey) && e.altKey && (this.activeTool === 'brush' || this.activeTool === 'eraser' || this.activeTool === 'smudge')) {
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      e.altKey &&
+      (this.activeTool === 'brush' || this.activeTool === 'eraser' || this.activeTool === 'smudge' || this.activeTool === 'blur')
+    ) {
       const tool = this.activeTool;
-      const startSize = tool === 'eraser' ? this.eraser.size : tool === 'smudge' ? this.smudge.size : this.brush.size;
+      const startSize =
+        tool === 'eraser' ? this.eraser.size : tool === 'smudge' ? this.smudge.size : tool === 'blur' ? this.blur.size : this.brush.size;
       this.gesture = { kind: 'resize-brush', pointerId: e.pointerId, startX: e.clientX, startSize, tool };
       this.updateCursor();
       return;
@@ -2892,7 +3071,7 @@ export class StudioEngine {
       this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to start drawing.', 'info');
       return;
     }
-    if (this.selection && !pointInRect(pt, this.selection)) {
+    if (this.selection && !this.isPointSelected(pt)) {
       this.callbacks.onToast?.('Your selection is active. Draw inside it, or press Ctrl+D to deselect.', 'info');
       return;
     }
@@ -2904,6 +3083,9 @@ export class StudioEngine {
         break;
       case 'smudge':
         this.startSmudgeGesture(e, pt, layer);
+        break;
+      case 'blur':
+        this.startBlurGesture(e, pt, layer);
         break;
       case 'bucket':
         this.bucketFillAt(pt, layer);
@@ -3130,17 +3312,19 @@ export class StudioEngine {
         g.layer.canvas = g.original;
         break;
       case 'smudge':
+      case 'blur':
       case 'shape':
       case 'gradient':
         g.layer.canvas = g.original;
         break;
       case 'select-move':
         g.layer.canvas = g.original;
-        this.selection = { ...g.baseSel };
+        if (g.lasso && g.basePoints) this.setLassoSelection(g.basePoints);
+        else this.selection = { ...g.baseSel };
         selectionChanged = true;
         break;
       case 'select-new':
-        this.selection = null;
+        this.restoreSelectionState(g.previous);
         selectionChanged = true;
         break;
       default:
@@ -3201,6 +3385,13 @@ export class StudioEngine {
         if (g.changed) this.requestRender();
         return;
       }
+      case 'blur': {
+        const coalesced = typeof e.getCoalescedEvents === 'function' ? e.getCoalescedEvents() : [];
+        const events: PointerEvent[] = coalesced.length ? coalesced : [e];
+        for (const ev of events) this.processBlurPoint(g, this.clientToDoc(ev.clientX, ev.clientY));
+        if (g.changed) this.requestRender();
+        return;
+      }
       case 'shape': {
         g.end = this.clientToDoc(e.clientX, e.clientY);
         g.shift = e.shiftKey;
@@ -3217,6 +3408,13 @@ export class StudioEngine {
       }
       case 'select-new': {
         const pt = this.clientToDoc(e.clientX, e.clientY);
+        if (g.lasso) {
+          const last = g.points[g.points.length - 1];
+          if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 1.25) g.points.push({ ...pt });
+          if (g.points.length >= 3) this.setLassoSelection(g.points);
+          this.requestRender();
+          return;
+        }
         const r = normRect(g.start, pt);
         const x = clamp(r.x, 0, this.width);
         const y = clamp(r.y, 0, this.height);
@@ -3234,7 +3432,12 @@ export class StudioEngine {
         g.moved = true;
         const nx = g.baseSel.x + dx;
         const ny = g.baseSel.y + dy;
-        this.selection = { ...g.baseSel, x: nx, y: ny };
+        if (g.lasso && g.basePoints) {
+          const shifted = g.basePoints.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+          this.setLassoSelection(shifted);
+        } else {
+          this.selection = { ...g.baseSel, x: nx, y: ny };
+        }
         this.redrawSelectionMove(g, nx, ny);
         this.requestRender();
         return;
@@ -3258,7 +3461,7 @@ export class StudioEngine {
         return;
       }
       case 'resize-brush': {
-        const maxSize = g.tool === 'smudge' ? 240 : 320;
+        const maxSize = g.tool === 'smudge' || g.tool === 'blur' ? 240 : 320;
         const next = clamp(Math.round(g.startSize + (e.clientX - g.startX) * 0.4), 1, maxSize);
         this.callbacks.onResizeBrush?.(next, g.tool);
         return;
@@ -3291,6 +3494,8 @@ export class StudioEngine {
       this.processStrokePoint(g, pt, this.eventPressure(e), true);
     } else if (g.kind === 'smudge') {
       this.processSmudgePoint(g, this.clientToDoc(e.clientX, e.clientY));
+    } else if (g.kind === 'blur') {
+      this.processBlurPoint(g, this.clientToDoc(e.clientX, e.clientY));
     } else if (g.kind === 'shape') {
       g.end = this.clientToDoc(e.clientX, e.clientY);
       this.redrawShape(g);
@@ -3298,6 +3503,11 @@ export class StudioEngine {
       g.end = this.clientToDoc(e.clientX, e.clientY);
       g.shift = e.shiftKey;
       this.redrawGradient(g);
+    } else if (g.kind === 'select-new' && g.lasso) {
+      const pt = this.clientToDoc(e.clientX, e.clientY);
+      const last = g.points[g.points.length - 1];
+      if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 0.5) g.points.push({ ...pt });
+      if (g.points.length >= 3) this.setLassoSelection(g.points);
     }
     this.finishGesture();
   }
@@ -3408,6 +3618,15 @@ export class StudioEngine {
         }
         break;
       }
+      case 'blur': {
+        if (g.changed) {
+          this.pushHistory('Blur stroke', g.prev, 0);
+        } else {
+          g.layer.canvas = g.original;
+          this.requestRender();
+        }
+        break;
+      }
       case 'shape': {
         const dist = Math.hypot(g.end.x - g.start.x, g.end.y - g.start.y);
         if (dist < 1.5 || !g.changed) {
@@ -3429,19 +3648,25 @@ export class StudioEngine {
         break;
       }
       case 'select-new': {
-        if (!this.selection || this.selection.w < 3 || this.selection.h < 3) this.selection = null;
-        else this.antsStart = performance.now();
+        if (!this.selection || this.selection.w < 3 || this.selection.h < 3) {
+          this.restoreSelectionState(g.previous);
+        } else {
+          this.antsStart = performance.now();
+        }
         this.emitDoc();
         this.requestRender();
         break;
       }
       case 'select-move': {
         if (g.moved) {
-          this.selection = {
-            ...g.baseSel,
-            x: this.selection ? this.selection.x : g.baseSel.x,
-            y: this.selection ? this.selection.y : g.baseSel.y,
-          };
+          if (!g.lasso) {
+            this.selection = {
+              ...g.baseSel,
+              x: this.selection ? this.selection.x : g.baseSel.x,
+              y: this.selection ? this.selection.y : g.baseSel.y,
+            };
+          }
+          this.antsStart = performance.now();
           this.pushHistory('Move selection', g.prev, 0);
         } else {
           g.layer.canvas = g.original;
@@ -3609,7 +3834,19 @@ export class StudioEngine {
       sy += (Math.random() - 0.5) * 2 * amount;
       sr *= 1 + (Math.random() - 0.5) * 0.28 * clamp(g.jitter, 0, 1);
     }
-    stampWithSymmetry(sctx, this.width, this.symmetry, sx, sy, sr, g.color, g.style, seed);
+    stampWithSymmetry(
+      sctx,
+      this.width,
+      this.height,
+      this.symmetryMode,
+      this.symmetryCount,
+      sx,
+      sy,
+      sr,
+      g.color,
+      g.style,
+      seed,
+    );
     sctx.globalAlpha = 1;
   }
 
@@ -3773,6 +4010,7 @@ export class StudioEngine {
       const dy = docY + 0.5 - y;
       for (let xx = 0; xx < bw; xx++) {
         const docX = x0 + xx;
+        if (this.selectionMask && !this.selectionMask[docY * W + docX]) continue;
         const dx = docX + 0.5 - x;
         let lx = dx;
         let ly = dy;
@@ -3940,6 +4178,7 @@ export class StudioEngine {
         const dy = docY + 0.5 - sy;
         for (let xx = 0; xx < bw; xx++) {
           const docX = x0 + xx;
+          if (this.selectionMask && !this.selectionMask[docY * W + docX]) continue;
           const dx = docX + 0.5 - sx;
           let lx = dx;
           let ly = dy;
@@ -4046,8 +4285,15 @@ export class StudioEngine {
     }
 
     /* -------- 3. deposit the carried paint -------- */
-    this.mixerDepositAt(g, s, sx, sy, radius, seed, pressure);
-    if (this.symmetry) this.mixerDepositAt(g, s, W - sx, sy, radius, seed, pressure);
+    const transforms = symmetryTransforms(this.symmetryMode, this.symmetryCount);
+    transforms.forEach((t, i) => {
+      if (i === 0) {
+        this.mixerDepositAt(g, s, sx, sy, radius, seed, pressure);
+      } else {
+        const p = symmetryPoint(t, W, H, sx, sy);
+        this.mixerDepositAt(g, s, p.x, p.y, radius, seed, pressure);
+      }
+    });
   }
 
   /** Remember or discard the reservoir at the end of a mixing stroke. */
@@ -4097,16 +4343,13 @@ export class StudioEngine {
     wctx.clearRect(0, 0, this.width, this.height);
     wctx.drawImage(g.original, 0, 0);
     if (stroke) {
-      if (this.selection) {
-        const r = rectFromSel(this.selection, this.width, this.height);
-        wctx.beginPath();
-        wctx.rect(r.x, r.y, r.w, r.h);
-        wctx.clip();
-      }
+      wctx.save();
+      if (this.selection) this.clipSelection(wctx);
       wctx.globalAlpha = clamp(g.opacity, 0, 1);
       if (g.erase) wctx.globalCompositeOperation = 'destination-out';
       else wctx.globalCompositeOperation = g.alphaLock ? 'source-atop' : g.blend;
       wctx.drawImage(stroke, 0, 0);
+      wctx.restore();
     }
     wctx.restore();
     g.dirty = false;
@@ -4191,23 +4434,21 @@ export class StudioEngine {
       /* sampling can fail on tainted canvases; imported images are local so this is rare */
     }
     if (g.carried.a <= 0.02) return;
-    wctx.save();
-    if (this.selection) {
-      const sr = rectFromSel(this.selection, this.width, this.height);
-      wctx.beginPath();
-      wctx.rect(sr.x, sr.y, sr.w, sr.h);
-      wctx.clip();
-    }
-    const grad = wctx.createRadialGradient(x, y, 0, x, y, r);
     const c = g.carried;
-    grad.addColorStop(0, `rgba(${c.r}, ${c.g}, ${c.b}, ${Math.min(1, c.a)})`);
-    grad.addColorStop(0.55, `rgba(${c.r}, ${c.g}, ${c.b}, ${Math.min(1, c.a) * 0.55})`);
-    grad.addColorStop(1, `rgba(${c.r}, ${c.g}, ${c.b}, 0)`);
+    wctx.save();
+    if (this.selection) this.clipSelection(wctx);
     wctx.globalAlpha = clamp(g.strength * 0.55, 0.02, 1);
-    wctx.fillStyle = grad;
-    wctx.beginPath();
-    wctx.arc(x, y, r, 0, Math.PI * 2);
-    wctx.fill();
+    for (const t of symmetryTransforms(this.symmetryMode, this.symmetryCount)) {
+      const p = t.mx === 1 && t.my === 1 && t.rotation === 0 ? { x, y } : symmetryPoint(t, this.width, this.height, x, y);
+      const grad = wctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r);
+      grad.addColorStop(0, `rgba(${c.r}, ${c.g}, ${c.b}, ${Math.min(1, c.a)})`);
+      grad.addColorStop(0.55, `rgba(${c.r}, ${c.g}, ${c.b}, ${Math.min(1, c.a) * 0.55})`);
+      grad.addColorStop(1, `rgba(${c.r}, ${c.g}, ${c.b}, 0)`);
+      wctx.fillStyle = grad;
+      wctx.beginPath();
+      wctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      wctx.fill();
+    }
     wctx.restore();
   }
 
@@ -4231,6 +4472,138 @@ export class StudioEngine {
     g.carry += dist - traveled;
     g.last = { ...pt };
     g.changed = true;
+  }
+
+  /* ---------------- Blur brush ---------------- */
+
+  private startBlurGesture(e: PointerEvent, pt: Point, layer: InternalLayer) {
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to blur.', 'info');
+      return;
+    }
+    const prev = this.snapshot();
+    const original = layer.canvas;
+    const working = cloneCanvas(original);
+    layer.canvas = working;
+    const g: BlurGesture = {
+      kind: 'blur',
+      pointerId: e.pointerId,
+      prev,
+      frame: this.getActiveFrame(),
+      layer,
+      original,
+      working,
+      last: { ...pt },
+      carry: 0,
+      size: this.blur.size,
+      strength: clamp(this.blur.strength, 0.05, 1),
+      dabIndex: 0,
+      changed: false,
+    };
+    this.gesture = g;
+    this.blurDab(g, pt.x, pt.y);
+    this.requestRender();
+  }
+
+  /**
+   * Soften one dab footprint. A box-blurred crop of the current layer is
+   * blended back through a feathered circular falloff so the brush behaves
+   * like a localized Gaussian blur rather than a smear.
+   */
+  private blurDabAt(g: BlurGesture, x: number, y: number) {
+    const wctx = g.working.getContext('2d', { willReadFrequently: true })!;
+    const W = this.width;
+    const H = this.height;
+    const r = Math.max(2, g.size / 2);
+    const softness = clamp(g.strength, 0.05, 1);
+    const blurRadius = clamp(Math.round(r * (0.14 + softness * 0.42)), 1, 32);
+    const ex = r + blurRadius;
+    let x0 = Math.max(0, Math.floor(x - ex));
+    let y0 = Math.max(0, Math.floor(y - ex));
+    let x1 = Math.min(W, Math.ceil(x + ex));
+    let y1 = Math.min(H, Math.ceil(y + ex));
+    const sel = this.selection;
+    if (sel) {
+      x0 = Math.max(x0, Math.floor(sel.x));
+      y0 = Math.max(y0, Math.floor(sel.y));
+      x1 = Math.min(x1, Math.ceil(sel.x + sel.w));
+      y1 = Math.min(y1, Math.ceil(sel.y + sel.h));
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+    const bw = x1 - x0;
+    const bh = y1 - y0;
+    const img = wctx.getImageData(x0, y0, bw, bh);
+    const data = img.data;
+    const blurred = blurRgba(data, bw, bh, blurRadius, 2);
+    const inner = r * 0.06;
+    const softStart = r * 0.42;
+    let touched = false;
+    for (let yy = 0; yy < bh; yy++) {
+      const docY = y0 + yy;
+      const dy = docY + 0.5 - y;
+      for (let xx = 0; xx < bw; xx++) {
+        const docX = x0 + xx;
+        const dx = docX + 0.5 - x;
+        const d = Math.sqrt(dx * dx + dy * dy);
+        if (d >= r) continue;
+        if (sel && !this.isPixelSelected(docX, docY)) continue;
+        const idx = (yy * bw + xx) * 4;
+        // Smooth feather from a strong centre to a gentle rim.
+        const edge = d <= softStart ? 1 : Math.max(0, 1 - (d - softStart) / Math.max(0.001, r - softStart));
+        const cov = Math.pow(edge, 1.6);
+        const cov2 = d <= inner ? 1 : cov;
+        const t = clamp(cov2 * softness * 0.68, 0, 1);
+        if (t <= 0.0005) continue;
+        const a0 = data[idx + 3];
+        if (a0 === 0 && blurred[idx + 3] === 0) continue;
+        if (g.layer.alphaLock) {
+          // Keep the original alpha silhouette exactly.
+          data[idx] = Math.round(data[idx] + (blurred[idx] - data[idx]) * t);
+          data[idx + 1] = Math.round(data[idx + 1] + (blurred[idx + 1] - data[idx + 1]) * t);
+          data[idx + 2] = Math.round(data[idx + 2] + (blurred[idx + 2] - data[idx + 2]) * t);
+        } else {
+          data[idx] = Math.round(data[idx] + (blurred[idx] - data[idx]) * t);
+          data[idx + 1] = Math.round(data[idx + 1] + (blurred[idx + 1] - data[idx + 1]) * t);
+          data[idx + 2] = Math.round(data[idx + 2] + (blurred[idx + 2] - data[idx + 2]) * t);
+          data[idx + 3] = Math.round(data[idx + 3] + (blurred[idx + 3] - data[idx + 3]) * t);
+        }
+        touched = true;
+      }
+    }
+    if (touched) {
+      wctx.putImageData(img, x0, y0);
+      g.changed = true;
+    }
+  }
+
+  private blurDab(g: BlurGesture, x: number, y: number) {
+    g.dabIndex++;
+    const transforms = symmetryTransforms(this.symmetryMode, this.symmetryCount);
+    transforms.forEach((t, i) => {
+      const p = i === 0 ? { x, y } : symmetryPoint(t, this.width, this.height, x, y);
+      this.blurDabAt(g, p.x, p.y);
+    });
+  }
+
+  private processBlurPoint(g: BlurGesture, pt: Point) {
+    const dx = pt.x - g.last.x;
+    const dy = pt.y - g.last.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.01) return;
+    const step = Math.max(2, g.size * 0.28);
+    let traveled = 0;
+    let guard = 0;
+    while (guard++ < 1500) {
+      const remaining = dist - traveled;
+      if (g.carry + remaining < step) break;
+      const need = step - g.carry;
+      traveled += need;
+      const t = clamp(traveled / dist, 0, 1);
+      this.blurDab(g, g.last.x + dx * t, g.last.y + dy * t);
+      g.carry = 0;
+    }
+    g.carry += dist - traveled;
+    g.last = { ...pt };
   }
 
   /* ---------------- Shapes ---------------- */
@@ -4339,21 +4712,19 @@ export class StudioEngine {
     wctx.clearRect(0, 0, this.width, this.height);
     wctx.drawImage(g.original, 0, 0);
     wctx.globalAlpha = clamp(this.shape.opacity, 0, 1);
-    if (this.selection) {
-      const sr = rectFromSel(this.selection, this.width, this.height);
-      wctx.beginPath();
-      wctx.rect(sr.x, sr.y, sr.w, sr.h);
-      wctx.clip();
-    }
-    this.drawOneShape(wctx, g.start, g.end, g.shift);
-    if (this.symmetry) {
-      this.drawOneShape(
-        wctx,
-        { x: this.width - g.start.x, y: g.start.y },
-        { x: this.width - g.end.x, y: g.end.y },
-        g.shift,
-        true,
-      );
+    if (this.selection) this.clipSelection(wctx);
+    const cx = this.width / 2;
+    const cy = this.height / 2;
+    for (const t of symmetryTransforms(this.symmetryMode, this.symmetryCount)) {
+      wctx.save();
+      if (t.mx !== 1 || t.my !== 1 || t.rotation !== 0) {
+        wctx.translate(cx, cy);
+        if (t.rotation) wctx.rotate(t.rotation);
+        wctx.scale(t.mx, t.my);
+        wctx.translate(-cx, -cy);
+      }
+      this.drawOneShape(wctx, g.start, g.end, g.shift);
+      wctx.restore();
     }
     wctx.restore();
     g.changed = true;
@@ -4417,12 +4788,7 @@ export class StudioEngine {
       grad.addColorStop(0, gs.reverse ? c2 : c1);
       grad.addColorStop(1, gs.reverse ? c1 : c2);
       wctx.globalAlpha = clamp(gs.opacity, 0, 1);
-      if (this.selection) {
-        const sr = rectFromSel(this.selection, this.width, this.height);
-        wctx.beginPath();
-        wctx.rect(sr.x, sr.y, sr.w, sr.h);
-        wctx.clip();
-      }
+      if (this.selection) this.clipSelection(wctx);
       wctx.fillStyle = grad;
       wctx.fillRect(0, 0, this.width, this.height);
     }
@@ -4436,7 +4802,7 @@ export class StudioEngine {
     const sx = Math.floor(pt.x);
     const sy = Math.floor(pt.y);
     if (sx < 0 || sy < 0 || sx >= this.width || sy >= this.height) return;
-    if (this.selection && !pointInRect(pt, this.selection)) return;
+    if (this.selection && !this.isPointSelected(pt)) return;
     const prev = this.snapshot();
     const working = cloneCanvas(layer.canvas);
     const changed = this.floodFill(working, sx, sy);
@@ -4499,12 +4865,14 @@ export class StudioEngine {
       data[i + 3] = fa;
     };
 
+    const mask = this.selectionMask;
+    const allowed = (p: number) => !mask || mask[p] === 1;
     let changed = false;
     if (!this.bucket.contiguous) {
       for (let y = y0; y < y1; y++) {
         for (let x = x0; x < x1; x++) {
           const p = y * W + x;
-          if (matches(p * 4)) {
+          if (allowed(p) && matches(p * 4)) {
             setPixel(p);
             changed = true;
           }
@@ -4512,7 +4880,7 @@ export class StudioEngine {
       }
     } else {
       const startP = sy * W + sx;
-      if (!matches(si)) return false;
+      if (!allowed(startP) || !matches(si)) return false;
       const visited = new Uint8Array(W * H);
       const stack = new Int32Array(W * H);
       let top = 0;
@@ -4526,28 +4894,28 @@ export class StudioEngine {
         const y = (p / W) | 0;
         if (x > x0) {
           const n = p - 1;
-          if (!visited[n] && matches(n * 4)) {
+          if (!visited[n] && allowed(n) && matches(n * 4)) {
             visited[n] = 1;
             stack[top++] = n;
           }
         }
         if (x < x1 - 1) {
           const n = p + 1;
-          if (!visited[n] && matches(n * 4)) {
+          if (!visited[n] && allowed(n) && matches(n * 4)) {
             visited[n] = 1;
             stack[top++] = n;
           }
         }
         if (y > y0) {
           const n = p - W;
-          if (!visited[n] && matches(n * 4)) {
+          if (!visited[n] && allowed(n) && matches(n * 4)) {
             visited[n] = 1;
             stack[top++] = n;
           }
         }
         if (y < y1 - 1) {
           const n = p + W;
-          if (!visited[n] && matches(n * 4)) {
+          if (!visited[n] && allowed(n) && matches(n * 4)) {
             visited[n] = 1;
             stack[top++] = n;
           }
@@ -4587,8 +4955,131 @@ export class StudioEngine {
 
   /* ---------------- Selection ---------------- */
 
+  /** Clear the rectangle/freehand outline, raster mask and floating-move helper. */
+  private clearSelectionState() {
+    this.selection = null;
+    this.selectionPoints = null;
+    this.selectionPath = null;
+    this.selectionMask = null;
+    this.selectionMaskCanvas = null;
+  }
+
+  private captureSelectionState(): SelectionSnapshot {
+    return {
+      rect: this.selection ? { ...this.selection } : null,
+      points: this.selectionPoints ? this.selectionPoints.map((p) => ({ ...p })) : null,
+      path: this.selectionPath,
+      mask: this.selectionMask,
+      maskCanvas: this.selectionMaskCanvas,
+    };
+  }
+
+  private restoreSelectionState(snap: SelectionSnapshot | null) {
+    if (!snap) {
+      this.clearSelectionState();
+      return;
+    }
+    this.selection = snap.rect ? { ...snap.rect } : null;
+    this.selectionPoints = snap.points ? snap.points.map((p) => ({ ...p })) : null;
+    this.selectionPath = snap.path;
+    this.selectionMask = snap.mask;
+    this.selectionMaskCanvas = snap.maskCanvas;
+  }
+
+  /** Build a freehand lasso selection from document-space points. */
+  private setLassoSelection(points: Point[]) {
+    if (points.length < 3) {
+      this.clearSelectionState();
+      return;
+    }
+    const W = this.width;
+    const H = this.height;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const p of points) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+    const x0 = clamp(minX, 0, W);
+    const y0 = clamp(minY, 0, H);
+    const x1 = clamp(maxX, 0, W);
+    const y1 = clamp(maxY, 0, H);
+    if (x1 - x0 < 2 || y1 - y0 < 2) {
+      this.clearSelectionState();
+      return;
+    }
+    const path = buildPolygonPath(points);
+    const rect: Rect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    const r = rectFromSel(rect, W, H);
+    if (r.w <= 0 || r.h <= 0) {
+      this.clearSelectionState();
+      return;
+    }
+    // Rasterise the outline into an alpha mask cropped to the bounding box.
+    const maskCanvas = makeCanvas(r.w, r.h);
+    const mctx = maskCanvas.getContext('2d', { willReadFrequently: true })!;
+    mctx.translate(-r.x, -r.y);
+    mctx.fillStyle = '#ffffff';
+    mctx.fill(path);
+    const md = mctx.getImageData(0, 0, r.w, r.h).data;
+    const mask = new Uint8Array(W * H);
+    let any = false;
+    for (let yy = 0; yy < r.h; yy++) {
+      const row = (r.y + yy) * W + r.x;
+      for (let xx = 0; xx < r.w; xx++) {
+        if (md[(yy * r.w + xx) * 4 + 3] > 0) {
+          mask[row + xx] = 1;
+          any = true;
+        }
+      }
+    }
+    if (!any) {
+      this.clearSelectionState();
+      return;
+    }
+    this.selection = rect;
+    this.selectionPoints = points.map((p) => ({ ...p }));
+    this.selectionPath = path;
+    this.selectionMask = mask;
+    this.selectionMaskCanvas = maskCanvas;
+  }
+
+  /** True when a document-space point lies inside the active selection. */
+  private isPointSelected(pt: Point): boolean {
+    if (!this.selection) return false;
+    if (this.selectionPoints) return pointInPolygon(this.selectionPoints, pt);
+    return pointInRect(pt, this.selection);
+  }
+
+  /** True when an integer pixel is inside the active selection (fast per-pixel path). */
+  private isPixelSelected(x: number, y: number): boolean {
+    if (!this.selection) return false;
+    if (this.selectionMask) {
+      if (x < 0 || y < 0 || x >= this.width || y >= this.height) return false;
+      return this.selectionMask[y * this.width + x] === 1;
+    }
+    return x >= this.selection.x && y >= this.selection.y && x <= this.selection.x + this.selection.w && y <= this.selection.y + this.selection.h;
+  }
+
+  /** Clip subsequent drawing to the active rectangular or freehand selection. */
+  private clipSelection(ctx: CanvasRenderingContext2D) {
+    if (!this.selection) return;
+    if (this.selectionPath) {
+      ctx.clip(this.selectionPath);
+    } else {
+      const r = rectFromSel(this.selection, this.width, this.height);
+      ctx.beginPath();
+      ctx.rect(r.x, r.y, r.w, r.h);
+      ctx.clip();
+    }
+  }
+
   private startSelectGesture(e: PointerEvent, pt: Point) {
-    if (this.selection && pointInRect(pt, this.selection)) {
+    if (this.selection && this.isPointSelected(pt)) {
       const frame = this.getActiveFrame();
       const layer = this.getActiveLayer(frame);
       if (!layer) return;
@@ -4601,9 +5092,21 @@ export class StudioEngine {
       const original = layer.canvas;
       const working = cloneCanvas(original);
       layer.canvas = working;
+      const lasso = !!this.selectionPath;
+      const basePoints = lasso && this.selectionPoints ? this.selectionPoints.map((p) => ({ ...p })) : null;
+      const baseMask = lasso ? this.selectionMaskCanvas : null;
       const floatCanvas = makeCanvas(Math.max(1, sr.w), Math.max(1, sr.h));
       if (sr.w > 0 && sr.h > 0) {
-        floatCanvas.getContext('2d')!.drawImage(original, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+        const fctx = floatCanvas.getContext('2d')!;
+        if (lasso && baseMask) {
+          // Cut pixels through the freehand mask instead of the bounding box.
+          fctx.drawImage(original, -sr.x, -sr.y);
+          fctx.globalCompositeOperation = 'destination-in';
+          fctx.drawImage(baseMask, 0, 0);
+          fctx.globalCompositeOperation = 'source-over';
+        } else {
+          fctx.drawImage(original, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+        }
       }
       this.gesture = {
         kind: 'select-move',
@@ -4617,15 +5120,26 @@ export class StudioEngine {
         baseSel: { ...this.selection },
         start: { ...pt },
         moved: false,
+        lasso,
+        basePoints,
+        baseMask,
       };
       return;
     }
-    // start a new rectangular selection
+    // Start a new rectangle or freehand lasso selection.
+    const previous = this.captureSelectionState();
     if (this.selection) {
-      this.selection = null;
+      this.clearSelectionState();
       this.emitDoc();
     }
-    this.gesture = { kind: 'select-new', pointerId: e.pointerId, start: { ...pt } };
+    this.gesture = {
+      kind: 'select-new',
+      pointerId: e.pointerId,
+      start: { ...pt },
+      lasso: this.selectMode === 'lasso',
+      points: [{ ...pt }],
+      previous,
+    };
     this.requestRender();
   }
 
@@ -4638,20 +5152,31 @@ export class StudioEngine {
     wctx.globalCompositeOperation = 'source-over';
     wctx.clearRect(0, 0, this.width, this.height);
     wctx.drawImage(g.original, 0, 0);
-    wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
-    wctx.drawImage(g.floatCanvas, nx, ny);
+    if (g.lasso && g.baseMask) {
+      // Lift only the selected freehand pixels, then drop them at the new offset.
+      const dx = Math.round(nx - g.baseSel.x);
+      const dy = Math.round(ny - g.baseSel.y);
+      wctx.globalCompositeOperation = 'destination-out';
+      wctx.drawImage(g.baseMask, sr.x, sr.y);
+      wctx.globalCompositeOperation = 'source-over';
+      wctx.drawImage(g.floatCanvas, sr.x + dx, sr.y + dy);
+    } else {
+      wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
+      wctx.drawImage(g.floatCanvas, nx, ny);
+    }
     wctx.restore();
   }
 
   deselect() {
     if (!this.selection) return;
-    this.selection = null;
+    this.clearSelectionState();
     this.emitDoc();
     this.requestRender();
   }
 
   selectAll() {
     if (this.gesture) return;
+    this.clearSelectionState();
     this.selection = { x: 0, y: 0, w: this.width, h: this.height };
     this.antsStart = performance.now();
     this.emitDoc();
@@ -4668,7 +5193,18 @@ export class StudioEngine {
     if (!layer) return false;
     const sr = rectFromSel(this.selection, this.width, this.height);
     const c = makeCanvas(Math.max(1, sr.w), Math.max(1, sr.h));
-    if (sr.w > 0 && sr.h > 0) c.getContext('2d')!.drawImage(layer.canvas, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+    if (sr.w > 0 && sr.h > 0) {
+      const cctx = c.getContext('2d')!;
+      if (this.selectionMaskCanvas) {
+        // Freehand selection: copy only pixels inside the lasso outline.
+        cctx.drawImage(layer.canvas, -sr.x, -sr.y);
+        cctx.globalCompositeOperation = 'destination-in';
+        cctx.drawImage(this.selectionMaskCanvas, 0, 0);
+        cctx.globalCompositeOperation = 'source-over';
+      } else {
+        cctx.drawImage(layer.canvas, sr.x, sr.y, sr.w, sr.h, 0, 0, sr.w, sr.h);
+      }
+    }
     this.clipboard = { canvas: c };
     // best-effort system clipboard copy
     try {
@@ -4715,11 +5251,17 @@ export class StudioEngine {
     const wctx = working.getContext('2d')!;
     wctx.save();
     wctx.setTransform(1, 0, 0, 1, 0, 0);
-    wctx.globalCompositeOperation = 'source-over';
-    wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
+    if (this.selectionMaskCanvas) {
+      // Clear only lasso-selected pixels; the rest of the bounding box stays intact.
+      wctx.globalCompositeOperation = 'destination-out';
+      wctx.drawImage(this.selectionMaskCanvas, sr.x, sr.y);
+    } else {
+      wctx.globalCompositeOperation = 'source-over';
+      wctx.clearRect(sr.x, sr.y, sr.w, sr.h);
+    }
     wctx.restore();
     layer.canvas = working;
-    if (!keepSelection) this.selection = null;
+    if (!keepSelection) this.clearSelectionState();
     this.pushHistory(label, prev, 0);
   }
 
@@ -4754,6 +5296,7 @@ export class StudioEngine {
     }
     wctx.drawImage(clip, px, py);
     layer.canvas = working;
+    this.clearSelectionState();
     this.selection = {
       x: clamp(px, -clip.width, this.width),
       y: clamp(py, -clip.height, this.height),
@@ -4810,7 +5353,7 @@ export class StudioEngine {
         this.syncWholeTrack(track);
         this.layerTracks.splice(activeIdx + 1, 0, track);
         this.activeTrackId = track.id;
-        this.selection = null;
+        this.clearSelectionState();
         this.ghostKey = '';
         this.pushHistory('Import image', prev, this.layerBytes());
         this.callbacks.onToast?.(`Added “${cleanName}” as a new layer.`, 'success');
@@ -4823,7 +5366,7 @@ export class StudioEngine {
       const idx = frame.layers.findIndex((l) => l.id === frame.activeLayerId);
       frame.layers.splice(idx + 1, 0, layer);
       frame.activeLayerId = layer.id;
-      this.selection = null;
+      this.clearSelectionState();
       this.ghostKey = '';
       this.pushHistory('Import image', prev, this.layerBytes());
       this.callbacks.onToast?.(`Added “${cleanName}” as a new layer.`, 'success');
@@ -4874,6 +5417,72 @@ export class StudioEngine {
   }
 
   /* ================================================================ */
+  /*  Filters & adjustments (live preview + undoable apply)           */
+  /* ================================================================ */
+
+  /** Compute a filtered copy of the active layer for on-canvas preview. */
+  previewFilter(filter: FilterId, params: FilterParams): boolean {
+    const layer = this.getActiveLayer();
+    if (!layer || layer.locked) {
+      this.filterPreview = null;
+      this.requestRender();
+      return false;
+    }
+    if (this.gesture) this.finishGesture();
+    const source = layer.canvas;
+    let result = applyFilter(source, filter, params);
+    const rctx = result.getContext('2d', { willReadFrequently: true })!;
+    if (layer.alphaLock) {
+      // Alpha lock keeps the original silhouette while colours are adjusted.
+      const sdata = source.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, this.width, this.height);
+      const rimg = rctx.getImageData(0, 0, this.width, this.height);
+      for (let i = 3; i < rimg.data.length; i += 4) rimg.data[i] = sdata.data[i];
+      rctx.putImageData(rimg, 0, 0);
+    }
+    if (this.selection) {
+      // Filters respect rectangular and freehand selections.
+      const clipped = makeCanvas(this.width, this.height);
+      const cctx = clipped.getContext('2d')!;
+      cctx.drawImage(source, 0, 0);
+      cctx.save();
+      this.clipSelection(cctx);
+      cctx.drawImage(result, 0, 0);
+      cctx.restore();
+      result = clipped;
+    }
+    this.filterPreview = { layerId: layer.id, source, result, filter, params: { ...params } };
+    this.requestRender();
+    return true;
+  }
+
+  /** Commit the current live filter preview as one undoable, timelapse-aware step. */
+  applyFilterPreview(): boolean {
+    const preview = this.filterPreview;
+    if (!preview) return false;
+    const layer = this.getActiveLayer();
+    if (!layer || layer.locked || layer.id !== preview.layerId || layer.canvas !== preview.source) {
+      this.cancelFilterPreview();
+      return false;
+    }
+    const prev = this.snapshot();
+    this.filterPreview = null;
+    layer.canvas = preview.result;
+    this.pushHistory(`Filter: ${FILTER_LABELS[preview.filter] ?? preview.filter}`, prev, 0);
+    return true;
+  }
+
+  /** Discard the live preview without changing layer pixels. */
+  cancelFilterPreview() {
+    if (!this.filterPreview) return;
+    this.filterPreview = null;
+    this.requestRender();
+  }
+
+  hasFilterPreview(): boolean {
+    return !!this.filterPreview;
+  }
+
+  /* ================================================================ */
   /*  Projects: new / save / load / demo                              */
   /* ================================================================ */
 
@@ -4911,9 +5520,10 @@ export class StudioEngine {
       this.playMode = demo.playMode;
       this.onion = { ...demo.onion };
       this.background = { mode: 'white', color: '#f7f3ea' };
-      this.selection = null;
+      this.clearSelectionState();
       this.clipboard = null;
-      this.symmetry = false;
+      this.resetSymmetryState();
+      this.filterPreview = null;
       this.pendingInteraction = null;
       this.stopPlaybackInternal();
       this.layerCounter = 8;
@@ -5338,9 +5948,10 @@ export class StudioEngine {
           ? this.frames[clamp(Math.round(Number(anyData.activeFrameIndex) || 0), 0, this.frames.length - 1)].id
           : '';
       this.mode = mode;
-      this.selection = null;
+      this.clearSelectionState();
       this.clipboard = null;
-      this.symmetry = false;
+      this.resetSymmetryState();
+      this.filterPreview = null;
       this.pendingInteraction = null;
       this.stopPlaybackInternal();
       this.resetHist('illustrate');

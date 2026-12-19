@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  BlurSettings,
   BrushSettings,
   BucketSettings,
   ColorValue,
@@ -9,8 +10,10 @@ import type {
   GradientSettings,
   NewProjectOptions,
   PlaybackState,
+  SelectionMode,
   ShapeSettings,
   SmudgeSettings,
+  SymmetryMode,
   TimelapseStats,
   TouchGestureSettings,
   ViewInfo,
@@ -52,6 +55,7 @@ export interface StudioState {
   brush: BrushSettings;
   eraser: EraserSettings;
   smudge: SmudgeSettings;
+  blur: BlurSettings;
   touchSettings: TouchGestureSettings;
   bucket: BucketSettings;
   gradient: GradientSettings;
@@ -60,7 +64,10 @@ export interface StudioState {
   primary: ColorValue;
   secondary: ColorValue;
   recentColors: ColorValue[];
+  selectMode: SelectionMode;
   symmetry: boolean;
+  symmetryMode: SymmetryMode;
+  symmetryCount: number;
   /** Live colour carried by a wet mixing brush during a stroke (null otherwise). */
   mixColor: ColorValue | null;
 
@@ -82,6 +89,8 @@ export interface StudioState {
   selectPreset: (id: string) => void;
   setEraser: (patch: Partial<EraserSettings>) => void;
   setSmudge: (patch: Partial<SmudgeSettings>) => void;
+  setBlur: (patch: Partial<BlurSettings>) => void;
+  setSelectMode: (mode: SelectionMode) => void;
   setTouchSettings: (patch: Partial<TouchGestureSettings>) => void;
   resetTouchSettings: () => void;
   setBucket: (patch: Partial<BucketSettings>) => void;
@@ -92,6 +101,8 @@ export interface StudioState {
   setSecondary: (color: ColorValue) => void;
   swapColors: () => void;
   setSymmetry: (on: boolean) => void;
+  setSymmetryMode: (mode: SymmetryMode) => void;
+  setSymmetryCount: (count: number) => void;
   openModal: (modal: ModalState) => void;
   closeModal: () => void;
   pushToast: (message: string, tone?: ToastTone) => void;
@@ -159,6 +170,7 @@ export const useStudio = create<StudioState>((set, get) => ({
     pressureOpacity: false,
   },
   smudge: { size: 42, strength: 0.65 },
+  blur: { size: 46, strength: 0.65 },
   touchSettings: loadTouchSettings(),
   bucket: { tolerance: 18, contiguous: true },
   gradient: { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 },
@@ -167,7 +179,10 @@ export const useStudio = create<StudioState>((set, get) => ({
   primary: { r: 20, g: 24, b: 38, a: 1 },
   secondary: { r: 255, g: 107, b: 74, a: 1 },
   recentColors: [],
+  selectMode: 'rect',
   symmetry: false,
+  symmetryMode: 'off',
+  symmetryCount: 6,
   mixColor: null,
 
   doc: null,
@@ -188,6 +203,8 @@ export const useStudio = create<StudioState>((set, get) => ({
   selectPreset: (id) => set({ brush: brushFromPreset(id), activeTool: 'brush' }),
   setEraser: (patch) => set((s) => ({ eraser: { ...s.eraser, ...patch } })),
   setSmudge: (patch) => set((s) => ({ smudge: { ...s.smudge, ...patch } })),
+  setBlur: (patch) => set((s) => ({ blur: { ...s.blur, ...patch } })),
+  setSelectMode: (selectMode) => set({ selectMode }),
   setTouchSettings: (patch) =>
     set((s) => {
       const next: TouchGestureSettings = {
@@ -224,7 +241,15 @@ export const useStudio = create<StudioState>((set, get) => ({
       const secondary = { ...s.primary, a: s.secondary.a };
       return { primary, secondary };
     }),
-  setSymmetry: (symmetry) => set({ symmetry }),
+  setSymmetry: (on) =>
+    set((s) => {
+      if (!on) return { symmetry: false, symmetryMode: 'off' as SymmetryMode };
+      const mode = s.symmetryMode === 'off' ? 'x' : s.symmetryMode;
+      return { symmetry: true, symmetryMode: mode };
+    }),
+  setSymmetryMode: (symmetryMode) => set({ symmetryMode, symmetry: symmetryMode !== 'off' }),
+  setSymmetryCount: (count) =>
+    set({ symmetryCount: Math.max(2, Math.min(12, Math.round(Number.isFinite(count) ? count : 6))) }),
   openModal: (modal) => set({ modal }),
   closeModal: () => set({ modal: null }),
   pushToast: (message, tone = 'info') => {

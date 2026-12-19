@@ -142,6 +142,70 @@ export interface SmudgeSettings {
   strength: number;
 }
 
+/** Soft blur brush controls. */
+export interface BlurSettings {
+  size: number;
+  strength: number;
+}
+
+/** Shape used by the Select tool. */
+export type SelectionMode = 'rect' | 'lasso';
+
+/** Ruler symmetry presets. */
+export type SymmetryMode = 'off' | 'x' | 'y' | 'quad' | 'radial';
+
+export interface SymmetrySettings {
+  mode: SymmetryMode;
+  /** Number of wedge copies when mode is `radial` (2-12). */
+  radialCount: number;
+}
+
+export const DEFAULT_SYMMETRY: SymmetrySettings = { mode: 'off', radialCount: 6 };
+
+/** Layer filter/adjustment identifiers. */
+export type FilterId = 'blur' | 'sharpen' | 'light' | 'color' | 'posterize' | 'invert' | 'grayscale' | 'sepia';
+
+export interface FilterParams {
+  radius: number;
+  amount: number;
+  brightness: number;
+  contrast: number;
+  hue: number;
+  saturation: number;
+  lightness: number;
+  levels: number;
+}
+
+export const DEFAULT_FILTER_PARAMS: FilterParams = {
+  radius: 8,
+  amount: 100,
+  brightness: 0,
+  contrast: 0,
+  hue: 0,
+  saturation: 0,
+  lightness: 0,
+  levels: 6,
+};
+
+export function filterDefaults(id: FilterId): FilterParams {
+  switch (id) {
+    case 'blur':
+      return { ...DEFAULT_FILTER_PARAMS, radius: 8 };
+    case 'sharpen':
+      return { ...DEFAULT_FILTER_PARAMS, amount: 65 };
+    case 'posterize':
+      return { ...DEFAULT_FILTER_PARAMS, levels: 6 };
+    case 'invert':
+    case 'grayscale':
+    case 'sepia':
+      return { ...DEFAULT_FILTER_PARAMS, amount: 100 };
+    case 'light':
+    case 'color':
+    default:
+      return { ...DEFAULT_FILTER_PARAMS };
+  }
+}
+
 export interface BucketSettings {
   tolerance: number;
   contiguous: boolean;
@@ -331,6 +395,8 @@ export interface DocInfo {
   redoLabel: string | null;
   selectionActive: boolean;
   symmetry: boolean;
+  symmetryMode: SymmetryMode;
+  symmetryCount: number;
   undoCount: number;
   historyMb: number;
 }

@@ -22,6 +22,7 @@ export function CanvasStage() {
   const brushSize = useStudio((s) => s.brush.size);
   const eraserSize = useStudio((s) => s.eraser.size);
   const smudgeSize = useStudio((s) => s.smudge.size);
+  const blurSize = useStudio((s) => s.blur.size);
   const zoom = useStudio((s) => s.view.zoom);
   const playing = useStudio((s) => s.playback.playing);
   const playbackFrameIndex = useStudio((s) => s.playback.frameIndex);
@@ -95,8 +96,16 @@ export function CanvasStage() {
   }, []);
 
   const ringDiameter =
-    activeTool === 'brush' ? brushSize : activeTool === 'eraser' ? eraserSize : activeTool === 'smudge' ? smudgeSize : 0;
-  const showRing = ['brush', 'eraser', 'smudge'].includes(activeTool) && !playing;
+    activeTool === 'brush'
+      ? brushSize
+      : activeTool === 'eraser'
+        ? eraserSize
+        : activeTool === 'smudge'
+          ? smudgeSize
+          : activeTool === 'blur'
+            ? blurSize
+            : 0;
+  const showRing = ['brush', 'eraser', 'smudge', 'blur'].includes(activeTool) && !playing;
 
   useEffect(() => {
     ringSizeRef.current = clamp(ringDiameter * zoom, 6, 900);

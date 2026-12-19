@@ -39,6 +39,8 @@ function adjustBrushSize(dir: 1 | -1) {
     st.setEraser({ size: Math.min(300, Math.max(1, st.eraser.size + dir * Math.max(1, Math.round(st.eraser.size * 0.15)))) });
   } else if (st.activeTool === 'smudge') {
     st.setSmudge({ size: Math.min(240, Math.max(4, st.smudge.size + dir * Math.max(1, Math.round(st.smudge.size * 0.15)))) });
+  } else if (st.activeTool === 'blur') {
+    st.setBlur({ size: Math.min(240, Math.max(4, st.blur.size + dir * Math.max(1, Math.round(st.blur.size * 0.15)))) });
   } else {
     st.setBrush({ size: Math.min(320, Math.max(1, st.brush.size + dir * Math.max(1, Math.round(st.brush.size * 0.15)))) });
   }
@@ -53,6 +55,8 @@ export default function App() {
   const brush = useStudio((s) => s.brush);
   const eraser = useStudio((s) => s.eraser);
   const smudge = useStudio((s) => s.smudge);
+  const blur = useStudio((s) => s.blur);
+  const selectMode = useStudio((s) => s.selectMode);
   const touchSettings = useStudio((s) => s.touchSettings);
   const bucket = useStudio((s) => s.bucket);
   const gradient = useStudio((s) => s.gradient);
@@ -60,7 +64,8 @@ export default function App() {
   const eyedropper = useStudio((s) => s.eyedropper);
   const primary = useStudio((s) => s.primary);
   const secondary = useStudio((s) => s.secondary);
-  const symmetry = useStudio((s) => s.symmetry);
+  const symmetryMode = useStudio((s) => s.symmetryMode);
+  const symmetryCount = useStudio((s) => s.symmetryCount);
 
   const imageInputRef = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
@@ -71,13 +76,18 @@ export default function App() {
   useEffect(() => engine.setBrush(brush), [brush]);
   useEffect(() => engine.setEraser(eraser), [eraser]);
   useEffect(() => engine.setSmudge(smudge), [smudge]);
+  useEffect(() => engine.setBlur(blur), [blur]);
+  useEffect(() => engine.setSelectMode(selectMode), [selectMode]);
   useEffect(() => engine.setTouchSettings(touchSettings), [touchSettings]);
   useEffect(() => engine.setBucket(bucket), [bucket]);
   useEffect(() => engine.setGradient(gradient), [gradient]);
   useEffect(() => engine.setShape(shape), [shape]);
   useEffect(() => engine.setEyedropper(eyedropper), [eyedropper]);
   useEffect(() => engine.setColors(primary, secondary), [primary, secondary]);
-  useEffect(() => engine.setSymmetry(symmetry), [symmetry]);
+  useEffect(() => {
+    engine.setSymmetryMode(symmetryMode);
+    engine.setSymmetryCount(symmetryCount);
+  }, [symmetryMode, symmetryCount]);
 
   /* Mode switches change the stage height; refit once layout has settled */
   useEffect(() => {
@@ -188,9 +198,18 @@ export default function App() {
         return;
       }
 
+      // L switches the Select tool to freehand lasso; M always returns to rectangle.
+      if (lower === 'l') {
+        e.preventDefault();
+        state.setSelectMode('lasso');
+        state.setActiveTool('select');
+        return;
+      }
+
       const tool = TOOL_BY_KEY[lower];
       if (tool) {
         e.preventDefault();
+        if (tool === 'select') state.setSelectMode('rect');
         state.setActiveTool(tool);
         return;
       }
