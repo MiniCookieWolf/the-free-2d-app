@@ -173,6 +173,21 @@ export function PaintStudio({ onBack, onImportImage }: { onBack: () => void; onI
     };
   }, []);
 
+  // Esc closes an open floating sheet before global shortcuts (for example a
+  // selection deselect) see the key. Capture + stopPropagation keeps one press
+  // dedicated to dismissing the sheet.
+  useEffect(() => {
+    if (!sheet) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      setSheet(null);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [sheet]);
+
   return (
     <div className={`pst-ui ${wide ? 'is-wide' : ''}`}>
       <PaintTopBar onImportImage={onImportImage} onOpenNew={openNewArtwork} onOpenReference={openReferencePicker} />

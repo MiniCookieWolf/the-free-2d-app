@@ -15,6 +15,7 @@ import type {
   FrameInfo,
   GradientSettings,
   LayerInfo,
+  LayerKind,
   LayerTrackInfo,
   MixerSettings,
   NewProjectOptions,
@@ -79,15 +80,48 @@ import {
 import { buildDemoArtwork } from './demo';
 import {
   mixPremultipliedPixel,
+  mixStraightInto,
   mixerGrain,
   mixerLoadRetention,
   mixerPickupRate,
   resolveMixer,
 } from './colorMix';
 
-/** Reusable scratch pixel for the per-pixel wet-mixing loops (double precision
+/** Reusable scratch pixels for the per-pixel wet-mixing loops (double precision
  * avoids colour drift when hundreds of reservoir dabs accumulate). */
 const MIX_PIXEL_OUT = new Float64Array(4);
+const MIX_STRAIGHT_OUT = new Float64Array(3);
+const COV_LUT_SIZE = 1024;
+const MIX_ONE_255 = 1 / 255;
+
+/** Deterministic 256x256 grain table: one array lookup replaces several hashes per pixel. */
+let MIX_GRAIN_LUT: Float32Array | null = null;
+function getMixGrainLut(): Float32Array {
+  if (!MIX_GRAIN_LUT) {
+    const lut = new Float32Array(256 * 256);
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) lut[x | (y << 8)] = mixerGrain(x * 0.71 + 0.37, y * 0.53 + 0.19, 1);
+    }
+    MIX_GRAIN_LUT = lut;
+  }
+  return MIX_GRAIN_LUT;
+}
+
+/** Mixer working canvases are read/written every dab, so request CPU-backed storage. */
+function cloneCanvasFrequent(src: HTMLCanvasElement): HTMLCanvasElement {
+  const c = makeCanvas(src.width, src.height);
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  ctx.drawImage(src, 0, 0);
+  return c;
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function toByte(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0;
+}
 
 export type ToolId =
   | 'brush'
@@ -138,6 +172,17 @@ interface InternalLayer {
   alphaLock: boolean;
   clipping: boolean;
   canvas: HTMLCanvasElement;
+  /** 'folder' entries are group containers; omitted/'layer' are raster layers. */
+  kind?: LayerKind;
+  /** Immediate parent folder id (absent/null at root). */
+  parentId?: string | null;
+  /** Folder expanded state in the layer list. */
+  collapsed?: boolean;
+}
+
+interface LayerTreeNode {
+  layer: InternalLayer;
+  children: LayerTreeNode[];
 }
 
 interface InternalFrame {
@@ -300,11 +345,18 @@ interface BlurGesture extends GestureBase {
   layer: InternalLayer;
   original: HTMLCanvasElement;
   working: HTMLCanvasElement;
+  /** Pre-blurred copy of the layer at the start of this stroke (reused by every dab). */
+  blurSource: HTMLCanvasElement;
+  /** Reusable crop/mask canvas for one dab footprint. */
+  scratch: HTMLCanvasElement;
+  /** Low-resolution alpha map for skipping empty regions and no-op strokes. */
+  proxyAlphas: Uint8Array | null;
+  proxyW: number;
+  proxyH: number;
   last: Point;
   carry: number;
   size: number;
   strength: number;
-  dabIndex: number;
   changed: boolean;
 }
 
@@ -618,11 +670,30 @@ export class StudioEngine {
   private compCanvas: HTMLCanvasElement | null = null;
   private groupCanvas: HTMLCanvasElement | null = null;
   private groupCtx: CanvasRenderingContext2D | null = null;
+  /** Reusable folder render targets indexed by nesting depth (folder-aware path only). */
+  private folderBaseScratch: HTMLCanvasElement[] = [];
+  private folderClipScratch: HTMLCanvasElement[] = [];
+  private clipScratch: HTMLCanvasElement[] = [];
   private strokeCanvas: HTMLCanvasElement | null = null;
   private strokeCtx: CanvasRenderingContext2D | null = null;
   private captureCanvas: HTMLCanvasElement | null = null;
   /** Paint left in the mixing brush between strokes when Auto clean is off. */
   private mixerReservoir: ReservoirPaint | null = null;
+  /** Radial brush-falloff lookup table shared by pickup and deposit loops. */
+  private mixCovLut = new Float32Array(COV_LUT_SIZE + 1);
+  private mixCovHardness = -1;
+  private mixCovTip = '';
+  /**
+   * Per-dab direct-mapped cache of opaque colour-mix results. Flat digital
+   * fills and repeated paint regions reuse the same destination colour across
+   * many pixels, so a (destination colour, carried colour, coverage bucket)
+   * key avoids most OKLab/OKLCh conversions during a wet stroke.
+   */
+  private mixCacheK1 = new Int32Array(16384);
+  private mixCacheK2 = new Int32Array(16384);
+  private mixCacheRgb = new Int32Array(16384);
+  private mixCacheGen = new Int32Array(16384);
+  private mixCacheStamp = 0;
   /** Live filter preview drawn in place of the active layer until applied/cancelled. */
   private filterPreview: {
     layerId: string;
@@ -856,13 +927,17 @@ export class StudioEngine {
         ...l,
         id: nid,
         locked: false,
-        canvas: shareCanvases ? l.canvas : cloneCanvas(l.canvas),
+        canvas: this.isFolder(l) ? makeCanvas(1, 1) : shareCanvases ? l.canvas : cloneCanvas(l.canvas),
       };
     });
+    frame.layers.forEach((l, i) => {
+      layers[i].parentId = l.parentId ? idMap.get(l.parentId) ?? null : null;
+    });
+    const fallbackActive = ([...layers].reverse().find((l) => !this.isFolder(l)) ?? layers[layers.length - 1])?.id ?? '';
     return {
       id: uid('fr'),
       layers,
-      activeLayerId: idMap.get(frame.activeLayerId) ?? layers[layers.length - 1].id,
+      activeLayerId: idMap.get(frame.activeLayerId) ?? fallbackActive,
     };
   }
 
@@ -1052,6 +1127,8 @@ export class StudioEngine {
     srcFrames.forEach((frame, c) => {
       const occ = new Map<string, number>();
       for (const layer of frame.layers) {
+        // Layer tracks have no folder rows; folders flatten into their child layers.
+        if (this.isFolder(layer)) continue;
         const baseName = (layer.name || 'Layer').trim().slice(0, 44) || 'Layer';
         const n = occ.get(baseName) ?? 0;
         occ.set(baseName, n + 1);
@@ -1180,7 +1257,156 @@ export class StudioEngine {
       alphaLock: false,
       clipping: false,
       canvas: makeCanvas(this.width, this.height),
+      kind: 'layer',
+      parentId: null,
+      collapsed: false,
     };
+  }
+
+  private createFolderLayer(name: string, parentId: string | null = null): InternalLayer {
+    // Folders never own pixels; a tiny transparent canvas keeps shared metadata
+    // code safe without allocating a full document-sized texture per folder.
+    return {
+      id: uid('ly'),
+      name,
+      visible: true,
+      opacity: 1,
+      blendMode: 'source-over',
+      locked: false,
+      alphaLock: false,
+      clipping: false,
+      canvas: makeCanvas(1, 1),
+      kind: 'folder',
+      parentId,
+      collapsed: false,
+    };
+  }
+
+  private isFolder(layer: InternalLayer): boolean {
+    return layer.kind === 'folder';
+  }
+
+  /** Toast helper for drawing tools invoked while a folder row is selected. */
+  private toastFolderSelected() {
+    const frame = this.getActiveFrame();
+    const active = frame.layers.find((l) => l.id === frame.activeLayerId);
+    if (active && this.isFolder(active)) {
+      this.callbacks.onToast?.(`"${active.name}" is a folder. Select a layer inside it to draw or edit pixels.`, 'info');
+    }
+  }
+
+  private frameHasFolders(frame: InternalFrame): boolean {
+    return frame.layers.some((l) => l.kind === 'folder' || !!l.parentId);
+  }
+
+  /**
+   * Build a folder tree from the flat bottom->top layer list. Valid documents
+   * keep each folder's descendants contiguous in preorder; this builder is
+   * tolerant of damaged project files and breaks cycles/unreachable nodes by
+   * promoting them back to the root.
+   */
+  private buildLayerTree(frame: InternalFrame): { roots: LayerTreeNode[]; nodes: Map<string, LayerTreeNode> } {
+    const nodes = new Map<string, LayerTreeNode>();
+    for (const l of frame.layers) nodes.set(l.id, { layer: l, children: [] });
+    const roots: LayerTreeNode[] = [];
+    for (const l of frame.layers) {
+      const node = nodes.get(l.id)!;
+      const parent = l.parentId ? nodes.get(l.parentId) : undefined;
+      if (parent && parent !== node && parent.layer.kind === 'folder') {
+        parent.children.push(node);
+      } else {
+        if (l.parentId) l.parentId = null;
+        roots.push(node);
+      }
+    }
+    const visited = new Set<string>();
+    const visit = (n: LayerTreeNode) => {
+      if (visited.has(n.layer.id)) return;
+      visited.add(n.layer.id);
+      for (const c of n.children) visit(c);
+    };
+    for (const r of roots) visit(r);
+    if (visited.size < nodes.size) {
+      for (const l of frame.layers) {
+        if (visited.has(l.id)) continue;
+        const node = nodes.get(l.id)!;
+        node.children = [];
+        l.parentId = null;
+        roots.push(node);
+        visit(node);
+      }
+    }
+    return { roots, nodes };
+  }
+
+  private flattenLayerTree(roots: LayerTreeNode[]): InternalLayer[] {
+    const out: InternalLayer[] = [];
+    const walk = (n: LayerTreeNode) => {
+      out.push(n.layer);
+      for (const c of n.children) walk(c);
+    };
+    for (const r of roots) walk(r);
+    return out;
+  }
+
+  private countTreeDescendants(node: LayerTreeNode): number {
+    let count = 0;
+    for (const c of node.children) count += 1 + this.countTreeDescendants(c);
+    return count;
+  }
+
+  private siblingNodes(tree: { roots: LayerTreeNode[]; nodes: Map<string, LayerTreeNode> }, layer: InternalLayer): LayerTreeNode[] {
+    const parent = layer.parentId ? tree.nodes.get(layer.parentId) : undefined;
+    return parent ? parent.children : tree.roots;
+  }
+
+  private nodeIsDescendant(tree: { nodes: Map<string, LayerTreeNode> }, id: string, ancestorId: string): boolean {
+    let cur = tree.nodes.get(id);
+    let guard = 0;
+    while (cur && cur.layer.parentId && guard++ < 64) {
+      if (cur.layer.parentId === ancestorId) return true;
+      cur = tree.nodes.get(cur.layer.parentId);
+    }
+    return false;
+  }
+
+  /** Flat index just after the last descendant of `layer` in the preorder list. */
+  private subtreeEndIndex(frame: InternalFrame, tree: { nodes: Map<string, LayerTreeNode> }, layer: InternalLayer): number {
+    const start = frame.layers.indexOf(layer);
+    let end = start;
+    while (end + 1 < frame.layers.length && this.nodeIsDescendant(tree, frame.layers[end + 1].id, layer.id)) end++;
+    return end;
+  }
+
+  /** Deep-clone a node and its folder descendants with fresh ids. Layer canvases stay copy-on-write. */
+  private cloneLayerSubtree(node: LayerTreeNode, parentId: string | null, renameRoot: boolean, lockedOverride = false): InternalLayer[] {
+    const src = node.layer;
+    const folder = this.isFolder(src);
+    const copy: InternalLayer = {
+      ...src,
+      id: uid('ly'),
+      name: renameRoot ? `${src.name} copy`.slice(0, 48) : src.name,
+      parentId,
+      locked: lockedOverride ? false : src.locked,
+      canvas: folder ? makeCanvas(1, 1) : src.canvas,
+    };
+    const out: InternalLayer[] = [copy];
+    for (const child of node.children) out.push(...this.cloneLayerSubtree(child, copy.id, false, lockedOverride));
+    return out;
+  }
+
+  private layerDisplayDepth(frame: InternalFrame, layer: InternalLayer): number {
+    let depth = 0;
+    let parentId = layer.parentId;
+    const seen = new Set<string>();
+    while (parentId && !seen.has(parentId)) {
+      seen.add(parentId);
+      const parent = frame.layers.find((l) => l.id === parentId);
+      if (!parent) break;
+      depth++;
+      parentId = parent.parentId;
+    }
+    return depth;
   }
 
   private fillLayer(layer: InternalLayer, css: string) {
@@ -1243,7 +1469,12 @@ export class StudioEngine {
   }
 
   getActiveLayer(frame = this.getActiveFrame()): InternalLayer | null {
-    return frame.layers.find((l) => l.id === frame.activeLayerId) ?? frame.layers[frame.layers.length - 1] ?? null;
+    const exact = frame.layers.find((l) => l.id === frame.activeLayerId);
+    if (exact) return this.isFolder(exact) ? null : exact;
+    for (let i = frame.layers.length - 1; i >= 0; i--) {
+      if (!this.isFolder(frame.layers[i])) return frame.layers[i];
+    }
+    return null;
   }
 
   private curHist(): HistoryState {
@@ -1384,7 +1615,10 @@ export class StudioEngine {
     return (
       `bg:${this.background.mode}:${this.background.color}|` +
       frame.layers
-        .map((l) => `${this.canvasId(l.canvas)}:${l.visible ? 1 : 0}:${l.opacity.toFixed(3)}:${l.blendMode}:${l.clipping ? 1 : 0}`)
+        .map(
+          (l) =>
+            `${l.kind === 'folder' ? 'F' : 'L'}:${l.parentId ?? ''}:${this.canvasId(l.canvas)}:${l.visible ? 1 : 0}:${l.opacity.toFixed(3)}:${l.blendMode}:${l.clipping ? 1 : 0}`,
+        )
         .join('|')
     );
   }
@@ -1464,10 +1698,22 @@ export class StudioEngine {
       }));
     }
 
-    const layersInfo: LayerInfo[] = frame.layers
-      .slice()
-      .reverse()
-      .map((l) => ({
+    // Layer list top -> bottom: folders come first, followed by their children
+    // indented by depth while the folder is expanded.
+    const tree = this.buildLayerTree(frame);
+    const displayOrder: { node: LayerTreeNode; depth: number }[] = [];
+    const walkDisplay = (nodes: LayerTreeNode[], depth: number) => {
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i];
+        displayOrder.push({ node, depth });
+        if (this.isFolder(node.layer) && !node.layer.collapsed) walkDisplay(node.children, depth + 1);
+      }
+    };
+    walkDisplay(tree.roots, 0);
+    const layersInfo: LayerInfo[] = displayOrder.map(({ node, depth }) => {
+      const l = node.layer;
+      const folder = this.isFolder(l);
+      return {
         id: l.id,
         name: l.name,
         visible: l.visible,
@@ -1476,8 +1722,15 @@ export class StudioEngine {
         locked: l.locked,
         alphaLock: l.alphaLock,
         clipping: l.clipping,
-        thumbnail: this.layerThumb(l),
-      }));
+        thumbnail: folder ? '' : this.layerThumb(l),
+        kind: folder ? 'folder' : 'layer',
+        parentId: l.parentId ?? null,
+        depth,
+        collapsed: folder ? l.collapsed !== false : false,
+        childCount: folder ? node.children.length : 0,
+        descendantCount: folder ? this.countTreeDescendants(node) : 0,
+      };
+    });
 
     // Layer rows, top-most first for the timeline UI (Flash-style row order).
     const layerTracks: LayerTrackInfo[] = inAnimLayers
@@ -1703,6 +1956,102 @@ export class StudioEngine {
    * Render a frame using the normal layer pipeline (blend modes, opacity, clipping).
    * If `fit` is provided the frame is rendered scaled to fitÃ—fitHeight.
    */
+  private getFolderScratch(kind: 'base' | 'clipFolder' | 'group', depth: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
+    const pool = kind === 'base' ? this.folderBaseScratch : kind === 'clipFolder' ? this.folderClipScratch : this.clipScratch;
+    let canvas = pool[depth];
+    if (!canvas) {
+      canvas = makeCanvas(this.width, this.height);
+      pool[depth] = canvas;
+    } else if (canvas.width !== this.width || canvas.height !== this.height) {
+      canvas.width = this.width;
+      canvas.height = this.height;
+    }
+    const ctx = canvas.getContext('2d')!;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.filter = 'none';
+    ctx.shadowBlur = 0;
+    ctx.shadowColor = 'transparent';
+    ctx.clearRect(0, 0, this.width, this.height);
+    ctx.restore();
+    return { canvas, ctx };
+  }
+
+  /**
+   * Folder-aware layer compositor. Children of each folder are rendered in
+   * isolation into a scratch canvas, then composited into their parent with
+   * the folder's opacity and blend mode; clipping semantics mirror the flat
+   * path (clipped nodes accumulate and are masked by the nearest base node
+   * below them in the same parent).
+   */
+  private renderFolderChildren(frame: InternalFrame, children: LayerTreeNode[], targetCtx: CanvasRenderingContext2D, depth: number) {
+    let base: HTMLCanvasElement | null = null;
+    let groupActive = false;
+    let group: { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null = null;
+    const flushGroup = () => {
+      if (!groupActive || !group) return;
+      if (base) {
+        const gctx = group.ctx;
+        gctx.save();
+        gctx.setTransform(1, 0, 0, 1, 0, 0);
+        gctx.globalAlpha = 1;
+        gctx.globalCompositeOperation = 'destination-in';
+        gctx.drawImage(base, 0, 0);
+        gctx.restore();
+        targetCtx.save();
+        targetCtx.globalAlpha = 1;
+        targetCtx.globalCompositeOperation = 'source-over';
+        targetCtx.drawImage(group.canvas, 0, 0);
+        targetCtx.restore();
+      }
+      group = this.getFolderScratch('group', depth);
+      groupActive = false;
+    };
+
+    for (const node of children) {
+      const layer = node.layer;
+      if (!layer.visible) continue;
+      const folder = this.isFolder(layer);
+      if (!layer.clipping) flushGroup();
+      let layerCanvas: HTMLCanvasElement;
+      if (folder) {
+        const target = this.getFolderScratch(layer.clipping ? 'clipFolder' : 'base', depth);
+        this.renderFolderChildren(frame, node.children, target.ctx, depth + 1);
+        layerCanvas = target.canvas;
+      } else {
+        const livePreview =
+          this.filterPreview && this.filterPreview.layerId === layer.id && this.filterPreview.source === layer.canvas
+            ? this.filterPreview.result
+            : null;
+        layerCanvas = livePreview ?? layer.canvas;
+      }
+      if (!layer.clipping) {
+        base = layerCanvas;
+        targetCtx.save();
+        targetCtx.globalAlpha = clamp(layer.opacity, 0, 1);
+        targetCtx.globalCompositeOperation = layer.blendMode;
+        targetCtx.drawImage(layerCanvas, 0, 0);
+        targetCtx.restore();
+      } else {
+        if (!base) continue;
+        if (!groupActive) {
+          group = this.getFolderScratch('group', depth);
+          groupActive = true;
+        }
+        const gctx = group!.ctx;
+        gctx.save();
+        gctx.setTransform(1, 0, 0, 1, 0, 0);
+        gctx.globalAlpha = clamp(layer.opacity, 0, 1);
+        gctx.globalCompositeOperation = 'source-over';
+        gctx.drawImage(layerCanvas, 0, 0);
+        gctx.restore();
+      }
+    }
+    flushGroup();
+  }
+
   private renderFrameTo(
     frame: InternalFrame,
     ctx: CanvasRenderingContext2D,
@@ -1729,6 +2078,19 @@ export class StudioEngine {
       }
     }
     ctx.scale(fitW / this.width, fitH / this.height);
+
+    if (this.frameHasFolders(frame)) {
+      // Folder-aware path: keep the scaled document transform (and fit rect) on
+      // the target while offscreen folder/clip canvases composite in document
+      // coordinates. Nothing special is needed for fit because canvases are
+      // drawn at document size.
+      const tree = this.buildLayerTree(frame);
+      // renderFolderChildren resets transforms on scratch contexts and saves the
+      // target transform around its draws, so fit scaling is preserved.
+      this.renderFolderChildren(frame, tree.roots, ctx, 0);
+      ctx.restore();
+      return;
+    }
 
     let base: HTMLCanvasElement | null = null;
     let groupActive = false;
@@ -2233,11 +2595,175 @@ export class StudioEngine {
     }
     const frame = this.getActiveFrame();
     const prev = this.snapshot();
-    const activeIdx = frame.layers.findIndex((l) => l.id === frame.activeLayerId);
+    const tree = this.buildLayerTree(frame);
+    const active = frame.layers.find((l) => l.id === frame.activeLayerId);
     const layer = this.createBlankLayer(`Layer ${++this.layerCounter}`);
-    frame.layers.splice(activeIdx + 1, 0, layer);
+    if (active && this.isFolder(active)) {
+      // A new layer created while a folder is selected goes to the top of it.
+      active.collapsed = false;
+      layer.parentId = active.id;
+      const end = this.subtreeEndIndex(frame, tree, active);
+      frame.layers.splice(end + 1, 0, layer);
+    } else if (active) {
+      // New layers share the active layer's parent and sit directly above it.
+      layer.parentId = active.parentId ?? null;
+      const idx = frame.layers.indexOf(active);
+      frame.layers.splice(idx + 1, 0, layer);
+    } else {
+      frame.layers.push(layer);
+    }
     frame.activeLayerId = layer.id;
     this.pushHistory('Add layer', prev, this.layerBytes());
+  }
+
+  /** Create an empty folder above the active node (or inside the root stack). */
+  addFolder() {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      this.callbacks.onToast?.('Layer folders are available in the Illustration and frame-strip layer stacks.', 'info');
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const prev = this.snapshot();
+    const tree = this.buildLayerTree(frame);
+    const active = frame.layers.find((l) => l.id === frame.activeLayerId);
+    const existing = new Set(frame.layers.map((l) => l.name));
+    let n = 1;
+    while (existing.has(`Folder ${n}`)) n++;
+    const folder = this.createFolderLayer(`Folder ${n}`, null);
+    if (active) {
+      folder.parentId = active.parentId ?? null;
+      const end = this.subtreeEndIndex(frame, tree, active);
+      frame.layers.splice(end + 1, 0, folder);
+    } else {
+      frame.layers.push(folder);
+    }
+    frame.activeLayerId = folder.id;
+    this.pushHistory('Add folder', prev, this.layerBytes());
+  }
+
+  /** Expand or collapse a folder in the layer list without creating history. */
+  setFolderCollapsed(id: string, collapsed: boolean) {
+    if (this.inLayerTimeline()) return false;
+    const frame = this.getActiveFrame();
+    const folder = frame.layers.find((l) => l.id === id);
+    if (!folder || !this.isFolder(folder)) return false;
+    const next = !!collapsed;
+    if ((folder.collapsed !== false) === next) return false;
+    folder.collapsed = next;
+    this.emitDoc();
+    return true;
+  }
+
+  toggleFolderCollapsed(id: string) {
+    if (this.inLayerTimeline()) return false;
+    const frame = this.getActiveFrame();
+    const folder = frame.layers.find((l) => l.id === id);
+    if (!folder || !this.isFolder(folder)) return false;
+    folder.collapsed = folder.collapsed === false;
+    this.emitDoc();
+    return true;
+  }
+
+  /** Wrap the active layer/folder in a new folder at the same stack position. */
+  groupActiveInFolder() {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      this.callbacks.onToast?.('Layer folders are available in the Illustration and frame-strip layer stacks.', 'info');
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const tree = this.buildLayerTree(frame);
+    const active = frame.layers.find((l) => l.id === frame.activeLayerId);
+    if (!active) return;
+    const activeNode = tree.nodes.get(active.id);
+    if (!activeNode) return;
+    const prev = this.snapshot();
+    const existing = new Set(frame.layers.map((l) => l.name));
+    let n = 1;
+    while (existing.has(`Folder ${n}`)) n++;
+    const folder = this.createFolderLayer(`Folder ${n}`, active.parentId ?? null);
+    folder.collapsed = false;
+    const siblings = this.siblingNodes(tree, active);
+    const idx = siblings.indexOf(activeNode);
+    if (idx < 0) return;
+    active.parentId = folder.id;
+    // Replace the active sibling with the new folder that now owns it.
+    siblings.splice(idx, 1, { layer: folder, children: [activeNode] });
+    frame.layers = this.flattenLayerTree(tree.roots);
+    // Select the new folder, matching the familiar group-then-ungroup flow.
+    frame.activeLayerId = folder.id;
+    this.ghostKey = '';
+    this.pushHistory('Group in folder', prev, this.layerBytes());
+  }
+
+  /** Move a folder's children up to its parent, then remove the empty folder. */
+  ungroupFolder(id?: string) {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) return false;
+    const frame = this.getActiveFrame();
+    const tree = this.buildLayerTree(frame);
+    const targetId = id ?? frame.activeLayerId;
+    const node = tree.nodes.get(targetId);
+    if (!node || !this.isFolder(node.layer)) return false;
+    const prev = this.snapshot();
+    const parentNode = node.layer.parentId ? tree.nodes.get(node.layer.parentId) ?? null : null;
+    const siblings = parentNode ? parentNode.children : tree.roots;
+    const oldParentId = parentNode ? parentNode.layer.id : null;
+    const idx = siblings.indexOf(node);
+    if (idx >= 0) {
+      for (const child of node.children) child.layer.parentId = oldParentId;
+      siblings.splice(idx, 1, ...node.children);
+    }
+    frame.layers = this.flattenLayerTree(tree.roots);
+    const nextActive = frame.layers.find((l) => l.id === frame.activeLayerId && !this.isFolder(l)) ?? frame.layers[Math.min(frame.layers.length - 1, Math.max(0, idx))] ?? frame.layers[0];
+    if (nextActive) frame.activeLayerId = nextActive.id;
+    this.ghostKey = '';
+    this.pushHistory('Ungroup folder', prev, 0);
+    return true;
+  }
+
+  /** Rows in the layer list order (top -> bottom), skipping children of collapsed folders. */
+  private layerDisplayRows(frame: InternalFrame): InternalLayer[] {
+    const tree = this.buildLayerTree(frame);
+    const out: InternalLayer[] = [];
+    const walk = (nodes: LayerTreeNode[]) => {
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const n = nodes[i];
+        out.push(n.layer);
+        if (this.isFolder(n.layer) && !n.layer.collapsed) walk(n.children);
+      }
+    };
+    walk(tree.roots);
+    return out;
+  }
+
+  /** Select the next/previous visible row in the layer list (Alt+] / Alt+[). */
+  selectAdjacentLayer(dir: 1 | -1) {
+    if (this.inLayerTimeline()) {
+      const order = this.layerTracks.slice().reverse();
+      const idx = order.findIndex((t) => t.id === this.activeTrackId);
+      if (idx < 0) return;
+      const next = order[Math.max(0, Math.min(order.length - 1, idx + dir))];
+      if (next && next.id !== this.activeTrackId) {
+        this.activeTrackId = next.id;
+        this.ghostKey = '';
+        this.emitDoc();
+        this.requestRender();
+      }
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const rows = this.layerDisplayRows(frame);
+    const idx = rows.findIndex((l) => l.id === frame.activeLayerId);
+    if (idx < 0) return;
+    const next = rows[Math.max(0, Math.min(rows.length - 1, idx + dir))];
+    if (next && next.id !== frame.activeLayerId) {
+      frame.activeLayerId = next.id;
+      this.ghostKey = '';
+      this.emitDoc();
+      this.requestRender();
+    }
   }
 
   duplicateLayer(id?: string) {
@@ -2274,20 +2800,17 @@ export class StudioEngine {
     }
     const frame = this.getActiveFrame();
     const targetId = id ?? frame.activeLayerId;
-    const idx = frame.layers.findIndex((l) => l.id === targetId);
-    if (idx < 0) return;
+    if (!frame.layers.some((l) => l.id === targetId)) return;
+    const tree = this.buildLayerTree(frame);
+    const srcNode = tree.nodes.get(targetId);
+    if (!srcNode) return;
     const prev = this.snapshot();
-    const src = frame.layers[idx];
-    const copy: InternalLayer = {
-      ...src,
-      id: uid('ly'),
-      name: `${src.name} copy`,
-      locked: false,
-      canvas: src.canvas, // shared until the copy is edited (copy-on-write)
-    };
-    frame.layers.splice(idx + 1, 0, copy);
-    frame.activeLayerId = copy.id;
-    this.pushHistory('Duplicate layer', prev, 0);
+    const clones = this.cloneLayerSubtree(srcNode, srcNode.layer.parentId ?? null, true);
+    // Insert the duplicate (and any folder descendants) directly above the source subtree.
+    const end = this.subtreeEndIndex(frame, tree, srcNode.layer);
+    frame.layers.splice(end + 1, 0, ...clones);
+    frame.activeLayerId = clones[0].id;
+    this.pushHistory('Duplicate layer', prev, this.isFolder(srcNode.layer) ? this.layerBytes() : 0);
   }
 
   deleteLayer(id?: string) {
@@ -2314,21 +2837,33 @@ export class StudioEngine {
     }
     const frame = this.getActiveFrame();
     const targetId = id ?? frame.activeLayerId;
-    const idx = frame.layers.findIndex((l) => l.id === targetId);
-    if (idx < 0) return;
-    if (frame.layers.length <= 1) {
+    if (!frame.layers.some((l) => l.id === targetId)) return;
+    const tree = this.buildLayerTree(frame);
+    const node = tree.nodes.get(targetId);
+    if (!node) return;
+    const folder = this.isFolder(node.layer);
+    const subtreeIds = new Set<string>();
+    const gather = (n: LayerTreeNode) => {
+      subtreeIds.add(n.layer.id);
+      for (const c of n.children) gather(c);
+    };
+    gather(node);
+    if (node.layer.locked || [...subtreeIds].some((sid) => tree.nodes.get(sid)?.layer.locked)) {
+      this.callbacks.onToast?.(folder ? 'This folder or one of its layers is locked. Unlock it first.' : 'This layer is locked. Unlock it first.', 'info');
+      return;
+    }
+    const remainingPixelLayers = frame.layers.filter((l) => !this.isFolder(l) && !subtreeIds.has(l.id)).length;
+    if (remainingPixelLayers <= 0) {
       this.callbacks.onToast?.('An artwork needs at least one layer.', 'info');
       return;
     }
-    if (frame.layers[idx].locked) {
-      this.callbacks.onToast?.('This layer is locked. Unlock it first.', 'info');
-      return;
-    }
     const prev = this.snapshot();
-    frame.layers.splice(idx, 1);
-    const next = frame.layers[Math.min(idx, frame.layers.length - 1)];
-    frame.activeLayerId = next.id;
-    this.pushHistory('Delete layer', prev, 0);
+    const start = frame.layers.indexOf(node.layer);
+    const end = this.subtreeEndIndex(frame, tree, node.layer);
+    frame.layers.splice(start, end - start + 1);
+    const next = frame.layers[Math.min(start, frame.layers.length - 1)];
+    frame.activeLayerId = next ? next.id : '';
+    this.pushHistory(folder ? 'Delete folder' : 'Delete layer', prev, 0);
   }
 
   mergeDown(id?: string) {
@@ -2395,24 +2930,45 @@ export class StudioEngine {
     }
     const frame = this.getActiveFrame();
     const targetId = id ?? frame.activeLayerId;
-    const idx = frame.layers.findIndex((l) => l.id === targetId);
-    if (idx <= 0) {
+    const tree = this.buildLayerTree(frame);
+    const upperNode = tree.nodes.get(targetId);
+    if (!upperNode) return;
+    if (this.isFolder(upperNode.layer)) {
+      this.callbacks.onToast?.('Folders cannot be merged down. Merge or move their layers instead.', 'info');
+      return;
+    }
+    const upper = upperNode.layer;
+    const siblings = this.siblingNodes(tree, upper);
+    const sIdx = siblings.indexOf(upperNode);
+    if (sIdx <= 0) {
       this.callbacks.onToast?.('There is no layer below to merge into.', 'info');
       return;
     }
-    const lower = frame.layers[idx - 1];
-    const upper = frame.layers[idx];
+    const lowerNode = siblings[sIdx - 1];
+    const lower = lowerNode.layer;
+    if (this.isFolder(lower)) {
+      this.callbacks.onToast?.('Cannot merge into a folder. Move this layer below the folder first.', 'info');
+      return;
+    }
     if (lower.locked) {
       this.callbacks.onToast?.('The layer below is locked.', 'info');
       return;
     }
     const prev = this.snapshot();
     const mergedCanvas = makeCanvas(this.width, this.height);
-    const fakeFrame: InternalFrame = { id: 'merge', layers: [lower, upper], activeLayerId: lower.id };
+    const fakeFrame: InternalFrame = {
+      id: 'merge',
+      layers: [
+        { ...lower, kind: 'layer', parentId: null },
+        { ...upper, kind: 'layer', parentId: null },
+      ],
+      activeLayerId: lower.id,
+    };
     this.renderFrameTo(fakeFrame, mergedCanvas.getContext('2d')!, { noBackground: true });
     const merged: InternalLayer = {
       ...lower,
       canvas: mergedCanvas,
+      kind: 'layer',
       opacity: 1,
       blendMode: 'source-over',
       clipping: false,
@@ -2420,7 +2976,9 @@ export class StudioEngine {
       visible: true,
       locked: lower.locked,
     };
-    frame.layers.splice(idx - 1, 2, merged);
+    const sibsParent = siblings === tree.roots ? tree.roots : siblings;
+    sibsParent.splice(sIdx - 1, 2, { layer: merged, children: [] });
+    frame.layers = this.flattenLayerTree(tree.roots);
     frame.activeLayerId = merged.id;
     this.pushHistory('Merge down', prev, this.layerBytes());
   }
@@ -2439,13 +2997,107 @@ export class StudioEngine {
       return;
     }
     const frame = this.getActiveFrame();
-    const idx = frame.layers.findIndex((l) => l.id === id);
+    const tree = this.buildLayerTree(frame);
+    const node = tree.nodes.get(id);
+    if (!node) return;
+    const siblings = this.siblingNodes(tree, node.layer);
+    const idx = siblings.indexOf(node);
     const to = idx + dir;
-    if (idx < 0 || to < 0 || to >= frame.layers.length) return;
+    if (idx < 0 || to < 0 || to >= siblings.length) return;
     const prev = this.snapshot();
-    const [layer] = frame.layers.splice(idx, 1);
-    frame.layers.splice(to, 0, layer);
+    const [moved] = siblings.splice(idx, 1);
+    siblings.splice(to, 0, moved);
+    frame.layers = this.flattenLayerTree(tree.roots);
+    this.ghostKey = '';
     this.pushHistory(dir > 0 ? 'Move layer up' : 'Move layer down', prev, 0);
+  }
+
+  /**
+   * Reorder a layer or folder by drag/drop. Positions are visual (top -> bottom):
+   * `above` / `below` insert next to the target within the target's parent,
+   * `inside` drops into the target folder at its top, and `top` / `bottom` with
+   * no target move to the root stack edges. Returns true when the order changed;
+   * the reorder is one undoable, timelapse-aware history step.
+   */
+  moveLayerRelative(
+    sourceId: string,
+    targetId: string | null,
+    position: 'above' | 'below' | 'inside' | 'top' | 'bottom',
+  ): boolean {
+    this.closePendingBeforeAction();
+    if (this.inLayerTimeline()) {
+      if (!targetId || position === 'inside' || position === 'top' || position === 'bottom') return false;
+      const src = this.layerTracks.find((t) => t.id === sourceId);
+      if (!src) return false;
+      const target = this.layerTracks.find((t) => t.id === targetId);
+      if (!target || sourceId === targetId) return false;
+      const prev = this.snapshot();
+      const rest = this.layerTracks.filter((t) => t.id !== sourceId);
+      const ti = rest.findIndex((t) => t.id === targetId);
+      if (ti < 0) return false;
+      // Bottom->top array: visually above = higher index than target.
+      const insert = position === 'above' ? ti + 1 : ti;
+      rest.splice(insert, 0, src);
+      const unchanged = rest.length === this.layerTracks.length && rest.every((t, i) => t.id === this.layerTracks[i].id);
+      if (unchanged) return false;
+      this.layerTracks = rest;
+      this.ghostKey = '';
+      this.pushHistory('Reorder layer', prev, 0);
+      return true;
+    }
+    const frame = this.getActiveFrame();
+    const tree = this.buildLayerTree(frame);
+    const source = tree.nodes.get(sourceId);
+    if (!source) return false;
+    if (targetId === sourceId) return false;
+    if (targetId && this.nodeIsDescendant(tree, targetId, sourceId)) return false;
+    let targetNode: LayerTreeNode | null = null;
+    if (targetId) {
+      targetNode = tree.nodes.get(targetId) ?? null;
+      if (!targetNode) return false;
+      if (position === 'inside' && !this.isFolder(targetNode.layer)) return false;
+    } else if (position !== 'top' && position !== 'bottom') {
+      return false;
+    }
+
+    const oldParentNode = source.layer.parentId ? tree.nodes.get(source.layer.parentId) ?? null : null;
+    const oldSiblings = oldParentNode ? oldParentNode.children : tree.roots;
+    const oldIndex = oldSiblings.indexOf(source);
+    if (oldIndex < 0) return false;
+    oldSiblings.splice(oldIndex, 1);
+
+    let newParentNode: LayerTreeNode | null = null;
+    let newSiblings: LayerTreeNode[];
+    let insertIndex: number;
+    if (!targetNode) {
+      newSiblings = tree.roots;
+      insertIndex = position === 'top' ? newSiblings.length : 0;
+    } else if (position === 'inside') {
+      newParentNode = targetNode;
+      newSiblings = targetNode.children;
+      insertIndex = newSiblings.length; // top of the folder
+      targetNode.layer.collapsed = false;
+    } else {
+      newParentNode = targetNode.layer.parentId ? tree.nodes.get(targetNode.layer.parentId) ?? null : null;
+      newSiblings = newParentNode ? newParentNode.children : tree.roots;
+      const ti = newSiblings.indexOf(targetNode);
+      if (ti < 0) return false;
+      insertIndex = position === 'above' ? ti + 1 : ti;
+    }
+    if (insertIndex < 0) insertIndex = 0;
+    if (insertIndex > newSiblings.length) insertIndex = newSiblings.length;
+    if (newParentNode === oldParentNode && insertIndex === oldIndex) {
+      // No movement: restore the removed node so the tree stays consistent.
+      oldSiblings.splice(oldIndex, 0, source);
+      return false;
+    }
+    const prev = this.snapshot();
+    source.layer.parentId = newParentNode ? newParentNode.layer.id : null;
+    newSiblings.splice(insertIndex, 0, source);
+    frame.layers = this.flattenLayerTree(tree.roots);
+    this.ghostKey = '';
+    this.pushHistory('Reorder layer', prev, 0);
+    return true;
   }
 
   renameLayer(id: string, name: string) {
@@ -2722,12 +3374,15 @@ export class StudioEngine {
       const layers = cur.layers.map((l) => {
         const nid = uid('ly');
         idMap.set(l.id, nid);
-        return { ...l, id: nid, locked: false, canvas: l.canvas };
+        return { ...l, id: nid, parentId: l.parentId ?? null, locked: false, canvas: this.isFolder(l) ? makeCanvas(1, 1) : l.canvas };
+      });
+      cur.layers.forEach((l, i) => {
+        layers[i].parentId = l.parentId ? idMap.get(l.parentId) ?? null : null;
       });
       frame = {
         id: uid('fr'),
         layers,
-        activeLayerId: idMap.get(cur.activeLayerId) ?? layers[layers.length - 1].id,
+        activeLayerId: idMap.get(cur.activeLayerId) ?? ([...layers].reverse().find((l) => !this.isFolder(l)) ?? layers[layers.length - 1]).id,
       };
     } else {
       frame = this.createBlankAnimationFrame();
@@ -2753,12 +3408,15 @@ export class StudioEngine {
     const layers = src.layers.map((l) => {
       const nid = uid('ly');
       idMap.set(l.id, nid);
-      return { ...l, id: nid, locked: false, canvas: l.canvas };
+      return { ...l, id: nid, parentId: l.parentId ?? null, locked: false, canvas: this.isFolder(l) ? makeCanvas(1, 1) : l.canvas };
+    });
+    src.layers.forEach((l, i) => {
+      layers[i].parentId = l.parentId ? idMap.get(l.parentId) ?? null : null;
     });
     const frame: InternalFrame = {
       id: uid('fr'),
       layers,
-      activeLayerId: idMap.get(src.activeLayerId) ?? layers[layers.length - 1].id,
+      activeLayerId: idMap.get(src.activeLayerId) ?? ([...layers].reverse().find((l) => !this.isFolder(l)) ?? layers[layers.length - 1]).id,
     };
     this.frames.splice(curIdx + 1, 0, frame);
     this.activeFrameId = frame.id;
@@ -3056,7 +3714,10 @@ export class StudioEngine {
 
     if (this.activeTool === 'text') {
       const layer = this.getActiveLayer();
-      if (!layer) return;
+      if (!layer) {
+        this.toastFolderSelected();
+        return;
+      }
       if (layer.locked) {
         this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to add text.', 'info');
         return;
@@ -3066,7 +3727,10 @@ export class StudioEngine {
     }
 
     const layer = this.getActiveLayer();
-    if (!layer) return;
+    if (!layer) {
+      this.toastFolderSelected();
+      return;
+    }
     if (layer.locked) {
       this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to start drawing.', 'info');
       return;
@@ -3692,7 +4356,8 @@ export class StudioEngine {
     }
     const prev = this.snapshot();
     const original = layer.canvas;
-    const working = cloneCanvas(original);
+    const mixingStroke = !erase && !!this.brush.mixer?.enabled;
+    const working = mixingStroke ? cloneCanvasFrequent(original) : cloneCanvas(original);
     layer.canvas = working;
 
     const stroke = this.ensureStroke();
@@ -3866,12 +4531,27 @@ export class StudioEngine {
     const dy = to.y - from.y;
     const dist = Math.hypot(dx, dy);
     if (dist < 0.001) return;
+    // Multi-copy symmetry multiplies the pixel work of every mixing dab. Scale
+    // dab spacing by sqrt(copies) for 3+ copies so radial/4-way wet strokes
+    // keep a similar cost per frame while preserving a dense, smooth trail.
+    let symmetryDabScale = 1;
+    if (g.mixer) {
+      const copies =
+        this.symmetryMode === 'off'
+          ? 1
+          : this.symmetryMode === 'x' || this.symmetryMode === 'y'
+            ? 2
+            : this.symmetryMode === 'quad'
+              ? 4
+              : Math.max(2, Math.min(12, Math.round(this.symmetryCount)));
+      if (copies > 2) symmetryDabScale = Math.sqrt(copies);
+    }
     let traveled = 0;
     let guard = 0;
     while (guard++ < 2000) {
       const pr = g.pressure;
       const r = effectiveRadius(g.baseSize, pr, g.pressureSize);
-      const step = Math.max(0.8, r * 2 * clamp(g.spacing, 0.02, 1));
+      const step = Math.max(0.8, r * 2 * clamp(g.spacing, 0.02, 1) * symmetryDabScale);
       if (g.carry + (dist - traveled) < step) break;
       const need = step - g.carry;
       traveled += need;
@@ -3895,6 +4575,35 @@ export class StudioEngine {
    * pass has already updated the reservoir; this loops the dab footprint and
    * blends each pixel using the selected colour model.
    */
+  /** Refill the radial coverage LUT only when hardness or tip shape changes. */
+  private fillMixCoverage(hardness: number, tip: string) {
+    const h = clamp(hardness, 0, 1);
+    if (this.mixCovHardness === h && this.mixCovTip === tip) return;
+    this.mixCovHardness = h;
+    this.mixCovTip = tip;
+    const lut = this.mixCovLut;
+    if (h >= 0.985) {
+      lut.fill(1, 0, COV_LUT_SIZE + 1);
+      lut[COV_LUT_SIZE] = 0;
+      return;
+    }
+    const solid = h * 0.72;
+    const pow = tip === 'soft' ? 1.65 : 1.35;
+    const inv = 1 / (1 - solid);
+    for (let i = 0; i <= COV_LUT_SIZE; i++) {
+      const d = Math.sqrt(i / COV_LUT_SIZE);
+      lut[i] = d <= solid ? 1 : Math.pow(1 - (d - solid) * inv, pow);
+    }
+    lut[COV_LUT_SIZE] = 0;
+  }
+
+  /**
+   * Deposit the currently carried paint for one dab at `(x, y)`. The pickup
+   * pass has already updated the reservoir; this loops the dab footprint once,
+   * using a radial coverage LUT, a sparse local-field sampler, precomputed
+   * bilinear weights and a fast path for opaque pixels in the selected colour
+   * model so large wet strokes stay inside the frame budget.
+   */
   private mixerDepositAt(
     g: StrokeGesture,
     s: MixerStrokeState,
@@ -3907,11 +4616,11 @@ export class StudioEngine {
     const wctx = g.working.getContext('2d');
     if (!wctx) return;
     const settings = s.settings;
-    const carriedA = clamp(s.carriedA, 0, 1);
+    const carriedA = s.carriedA < 0 ? 0 : s.carriedA > 1 ? 1 : s.carriedA;
     if (carriedA <= 0.0004) return;
-    const cr = clamp(s.carriedR, 0, 1);
-    const cg = clamp(s.carriedG, 0, 1);
-    const cb = clamp(s.carriedB, 0, 1);
+    const cr = clamp01(s.carriedR);
+    const cg = clamp01(s.carriedG);
+    const cb = clamp01(s.carriedB);
     const W = this.width;
     const H = this.height;
     const flat = g.style.tip === 'flat';
@@ -3919,6 +4628,7 @@ export class StudioEngine {
     const ca = Math.cos(ang);
     const sa = Math.sin(ang);
     const flatness = clamp(g.style.flatness, 0.08, 1);
+    const invFlat = 1 / flatness;
     const ex = flat ? Math.abs(ca) * radius + Math.abs(sa) * radius * flatness : radius;
     const ey = flat ? Math.abs(sa) * radius + Math.abs(ca) * radius * flatness : radius;
     let x0 = Math.max(0, Math.floor(x - ex - 1));
@@ -3937,9 +4647,6 @@ export class StudioEngine {
     const bh = y1 - y0;
     const img = wctx.getImageData(x0, y0, bw, bh);
     const data = img.data;
-    const hardness = clamp(g.style.hardness, 0, 1);
-    const solid = hardness >= 0.985 ? 1 : hardness * 0.72;
-    const falloffPow = g.style.tip === 'soft' ? 1.65 : 1.35;
     const texAmt = clamp(g.style.texture, 0, 1);
     const textured = texAmt > 0.001;
     const flow = effectiveFlow(g.flow, pressure, g.pressureOpacity);
@@ -3948,34 +4655,75 @@ export class StudioEngine {
     const cfg = { perceptualStrength: settings.perceptual / 100, hueBlend: settings.hueBlend / 100 };
     const out = MIX_PIXEL_OUT;
     const wetMix = settings.mixWithCanvas;
+    const mode = settings.colorMixing;
+    const alphaLock = g.alphaLock;
+    const selMask = this.selectionMask;
+    const invR2 = 1 / (radius * radius);
+    const covLut = this.mixCovLut;
+    const grainLut = getMixGrainLut();
+    const grainOx = (seed * 13) & 255;
+    const grainOy = (seed * 7) & 255;
+    const needGrain = textured;
+    const wetAmt = clamp01((settings.wet / 100) * 0.85 + 0.15);
+    const diffBase = diffusion * (0.16 + 0.42 * wetAmt);
+    const flowFactor = flow * carriedA * master;
+
+    // Grain x-index per column once per dab instead of per pixel.
+    let grainX: Uint8Array | null = null;
+    if (needGrain) {
+      const gx = new Uint8Array(bw);
+      for (let xx = 0; xx < bw; xx++) gx[xx] = ((((x0 + xx) * 0.55) | 0) + grainOx) & 255;
+      grainX = gx;
+    }
 
     // Real-time local paint field: a small, softly blurred colour grid sampled
-    // from the canvas under this dab. Feeding it into the carried paint per
-    // pixel lets adjacent colours melt together inside the brush footprint as
-    // the pointer moves, instead of only blending along the reservoir trail.
+    // sparsely from the canvas under this dab. Feeding it into the carried
+    // paint per pixel lets adjacent colours melt together inside the brush
+    // footprint as the pointer moves, instead of only blending along the
+    // reservoir trail.
     let blurW = 0;
     let blurH = 0;
     let blurCell = 1;
-    let blurGrid: Float64Array | null = null;
+    let blurGrid: Float32Array | null = null;
     if (diffusion > 0.001) {
       blurCell = Math.max(3, Math.min(14, Math.round(radius * 0.22)));
       blurW = Math.max(1, Math.ceil(bw / blurCell));
       blurH = Math.max(1, Math.ceil(bh / blurCell));
-      const sums = new Float64Array(blurW * blurH * 4);
-      for (let yy = 0; yy < bh; yy++) {
-        const gy = Math.min(blurH - 1, Math.floor(yy / blurCell));
-        for (let xx = 0; xx < bw; xx++) {
-          const idx = (yy * bw + xx) * 4;
-          const pa = data[idx + 3] / 255;
-          if (pa <= 0.004) continue;
-          const c = (gy * blurW + Math.min(blurW - 1, Math.floor(xx / blurCell))) * 4;
-          sums[c] += (data[idx] / 255) * pa;
-          sums[c + 1] += (data[idx + 1] / 255) * pa;
-          sums[c + 2] += (data[idx + 2] / 255) * pa;
-          sums[c + 3] += pa;
+      const cellCount = blurW * blurH;
+      const sums = new Float32Array(cellCount * 4);
+      const fieldStride = Math.max(1, Math.floor(blurCell / 3));
+      for (let gy = 0; gy < blurH; gy++) {
+        const yStart = gy * blurCell;
+        const yEnd = Math.min(bh, yStart + blurCell);
+        for (let gx = 0; gx < blurW; gx++) {
+          const xStart = gx * blurCell;
+          const xEnd = Math.min(bw, xStart + blurCell);
+          let sr = 0;
+          let sg = 0;
+          let sb = 0;
+          let sa = 0;
+          for (let yy = yStart; yy < yEnd; yy += fieldStride) {
+            const row = yy * bw;
+            const docY = y0 + yy;
+            for (let xx = xStart; xx < xEnd; xx += fieldStride) {
+              if (selMask && !selMask[docY * W + x0 + xx]) continue;
+              const idx = (row + xx) * 4;
+              const pa = data[idx + 3] * MIX_ONE_255;
+              if (pa <= 0.004) continue;
+              sr += data[idx] * MIX_ONE_255 * pa;
+              sg += data[idx + 1] * MIX_ONE_255 * pa;
+              sb += data[idx + 2] * MIX_ONE_255 * pa;
+              sa += pa;
+            }
+          }
+          const c = (gy * blurW + gx) * 4;
+          sums[c] = sr;
+          sums[c + 1] = sg;
+          sums[c + 2] = sb;
+          sums[c + 3] = sa;
         }
       }
-      blurGrid = new Float64Array(blurW * blurH * 4);
+      blurGrid = new Float32Array(cellCount * 4);
       for (let gy = 0; gy < blurH; gy++) {
         for (let gx = 0; gx < blurW; gx++) {
           let rr = 0;
@@ -3983,10 +4731,11 @@ export class StudioEngine {
           let bb = 0;
           let aa = 0;
           for (let oy = -1; oy <= 1; oy++) {
-            const ny = clamp(gy + oy, 0, blurH - 1);
+            const ny = gy + oy < 0 ? 0 : gy + oy >= blurH ? blurH - 1 : gy + oy;
+            const nrow = ny * blurW * 4;
             for (let ox = -1; ox <= 1; ox++) {
-              const nx = clamp(gx + ox, 0, blurW - 1);
-              const c = (ny * blurW + nx) * 4;
+              const nx = gx + ox < 0 ? 0 : gx + ox >= blurW ? blurW - 1 : gx + ox;
+              const c = nrow + nx * 4;
               rr += sums[c];
               gg += sums[c + 1];
               bb += sums[c + 2];
@@ -3994,9 +4743,6 @@ export class StudioEngine {
             }
           }
           const c = (gy * blurW + gx) * 4;
-          // Store blurred premultiplied sums and alpha sums. Sampling divides
-          // the blended colour sums by the blended alpha sum, which keeps the
-          // straight colour exact across cells of different pixel counts.
           blurGrid[c] = rr;
           blurGrid[c + 1] = gg;
           blurGrid[c + 2] = bb;
@@ -4005,105 +4751,191 @@ export class StudioEngine {
       }
     }
 
+    // Local paint field mapped to nearest field cells. Each cell gets one
+    // carried colour (constant without diffusion), plus pre-quantized cache
+    // keys and 8-bit carried bytes so the per-pixel loop only touches compact
+    // typed arrays.
+    let fieldCol: Int32Array | null = null;
+    if (blurGrid) {
+      fieldCol = new Int32Array(bw);
+      for (let xx = 0; xx < bw; xx++) {
+        const cx = (xx / blurCell) | 0;
+        fieldCol[xx] = cx < blurW ? cx : blurW - 1;
+      }
+    }
+    const cells = blurGrid ? blurW * blurH : 1;
+    const cellLR = new Float32Array(cells);
+    const cellLG = new Float32Array(cells);
+    const cellLB = new Float32Array(cells);
+    const cellR8 = new Uint8Array(cells);
+    const cellG8 = new Uint8Array(cells);
+    const cellB8 = new Uint8Array(cells);
+    const cellKey2 = new Int32Array(cells);
+    const cellTint = diffBase * 0.72;
+    for (let c = 0; c < cells; c++) {
+      let lr = cr;
+      let lg = cg;
+      let lb = cb;
+      if (blurGrid) {
+        const k = c * 4;
+        const aa = blurGrid[k + 3];
+        if (aa > 0.02) {
+          const inv = 1 / aa;
+          lr = cr + (blurGrid[k] * inv - cr) * cellTint;
+          lg = cg + (blurGrid[k + 1] * inv - cg) * cellTint;
+          lb = cb + (blurGrid[k + 2] * inv - cb) * cellTint;
+        }
+      }
+      lr = lr < 0 ? 0 : lr > 1 ? 1 : lr;
+      lg = lg < 0 ? 0 : lg > 1 ? 1 : lg;
+      lb = lb < 0 ? 0 : lb > 1 ? 1 : lb;
+      cellLR[c] = lr;
+      cellLG[c] = lg;
+      cellLB[c] = lb;
+      cellR8[c] = (lr * 255 + 0.5) | 0;
+      cellG8[c] = (lg * 255 + 0.5) | 0;
+      cellB8[c] = (lb * 255 + 0.5) | 0;
+      cellKey2[c] = ((lr * 127 + 0.5) | 0) | (((lg * 127 + 0.5) | 0) << 7) | (((lb * 127 + 0.5) | 0) << 14);
+    }
+
+    // Per-dab opaque-result cache. Keys combine destination colour, 7-bit
+    // quantized coverage and 7-bit quantized carried colour; on solid fills
+    // almost every pixel after the first few is a cache hit.
+    let stamp = ++this.mixCacheStamp;
+    if (stamp >= 0x7fffffff) {
+      this.mixCacheGen.fill(0);
+      this.mixCacheStamp = 1;
+      stamp = 1;
+    }
+    const cacheK1 = this.mixCacheK1;
+    const cacheK2 = this.mixCacheK2;
+    const cacheRgb = this.mixCacheRgb;
+    const cacheGen = this.mixCacheGen;
+    // Grain is only needed when the tip is actually textured; the diffusion
+    // tint now lives on smoothed field cells.
     for (let yy = 0; yy < bh; yy++) {
       const docY = y0 + yy;
       const dy = docY + 0.5 - y;
+      const rowCellBase = fieldCol ? ((yy / blurCell) | 0) * blurW : 0;
+      const grainRowShift = textured ? (((((docY * 0.55) | 0) + grainOy) & 255) << 8) : 0;
+      const rowBase = docY * W + x0;
       for (let xx = 0; xx < bw; xx++) {
-        const docX = x0 + xx;
-        if (this.selectionMask && !this.selectionMask[docY * W + docX]) continue;
-        const dx = docX + 0.5 - x;
+        if (selMask && !selMask[rowBase + xx]) continue;
+        const dx = x0 + xx + 0.5 - x;
         let lx = dx;
         let ly = dy;
         if (flat) {
           const rx = dx * ca + dy * sa;
           const ry = -dx * sa + dy * ca;
           lx = rx;
-          ly = ry / flatness;
+          ly = ry * invFlat;
         }
-        const d = Math.sqrt(lx * lx + ly * ly) / radius;
-        if (d >= 1) continue;
-        let cov = hardness >= 0.985 || d <= solid ? 1 : Math.pow(1 - (d - solid) / Math.max(1e-6, 1 - solid), falloffPow);
+        const q = (lx * lx + ly * ly) * invR2;
+        if (q >= 1) continue;
+        let cov = covLut[(q * COV_LUT_SIZE) | 0];
         if (cov <= 0.0005) continue;
-        const gr = mixerGrain(docX * 0.55, docY * 0.55, seed);
-        if (textured) cov *= clamp(1 - texAmt * (0.25 + 0.85 * gr), 0, 1);
-        const t = clamp(cov * flow * carriedA * master, 0, 1);
+        if (textured) {
+          const gr = grainLut[(grainX as Uint8Array)[xx] | grainRowShift];
+          const tc = 1 - texAmt * (0.25 + 0.85 * gr);
+          if (tc <= 0) continue;
+          cov *= tc;
+        }
+        let t = cov * flowFactor;
+        if (t > 1) t = 1;
         if (t <= 0.0005) continue;
 
         const idx = (yy * bw + xx) * 4;
-        const pa = data[idx + 3] / 255;
-        if (g.alphaLock && pa <= 0.002) continue;
-        const pr = data[idx] / 255;
-        const pg = data[idx + 1] / 255;
-        const pb = data[idx + 2] / 255;
+        const a8 = data[idx + 3];
+        if (alphaLock && a8 === 0) continue;
+        const cell = fieldCol ? rowCellBase + fieldCol[xx] : 0;
 
-        // Bristle diffusion: mix the carried paint with a bilinear sample of
-        // the blurred local paint field. This is what melts wet edges together
-        // in real time while the brush is still moving.
-        let lr = cr;
-        let lg = cg;
-        let lb = cb;
-        if (diffusion > 0.001 && pa > 0.004) {
-          let wetR = pr;
-          let wetG = pg;
-          let wetB = pb;
-          if (blurGrid) {
-            const fx = clamp((xx + 0.5) / blurCell - 0.5, 0, blurW - 1);
-            const fy = clamp((yy + 0.5) / blurCell - 0.5, 0, blurH - 1);
-            const ix0 = Math.floor(fx);
-            const iy0 = Math.floor(fy);
-            const ix1 = Math.min(blurW - 1, ix0 + 1);
-            const iy1 = Math.min(blurH - 1, iy0 + 1);
-            const tx = fx - ix0;
-            const ty = fy - iy0;
-            const i00 = (iy0 * blurW + ix0) * 4;
-            const i10 = (iy0 * blurW + ix1) * 4;
-            const i01 = (iy1 * blurW + ix0) * 4;
-            const i11 = (iy1 * blurW + ix1) * 4;
-            const w00 = (1 - tx) * (1 - ty);
-            const w10 = tx * (1 - ty);
-            const w01 = (1 - tx) * ty;
-            const w11 = tx * ty;
-            const avgA = blurGrid[i00 + 3] * w00 + blurGrid[i10 + 3] * w10 + blurGrid[i01 + 3] * w01 + blurGrid[i11 + 3] * w11;
-            if (avgA > 0.02) {
-              wetR = (blurGrid[i00] * w00 + blurGrid[i10] * w10 + blurGrid[i01] * w01 + blurGrid[i11] * w11) / avgA;
-              wetG = (blurGrid[i00 + 1] * w00 + blurGrid[i10 + 1] * w10 + blurGrid[i01 + 1] * w01 + blurGrid[i11 + 1] * w11) / avgA;
-              wetB = (blurGrid[i00 + 2] * w00 + blurGrid[i10 + 2] * w10 + blurGrid[i01 + 2] * w01 + blurGrid[i11 + 2] * w11) / avgA;
-            }
-          }
-          const wetAmt = clamp((settings.wet / 100) * 0.85 + 0.15, 0, 1);
-          const tint = diffusion * (0.16 + 0.42 * wetAmt) * (0.35 + 0.65 * gr) * (0.55 + 0.45 * Math.min(1, pa * 1.2));
-          lr = cr + (wetR - cr) * tint;
-          lg = cg + (wetG - cg) * tint;
-          lb = cb + (wetB - cb) * tint;
-        }
-
-        let straightR: number;
-        let straightG: number;
-        let straightB: number;
-        let outA: number;
         if (wetMix) {
-          mixPremultipliedPixel(pr * pa, pg * pa, pb * pa, pa, lr, lg, lb, 1, t, settings.colorMixing, cfg, out);
+          if (a8 === 0) {
+            // Transparent destination: deposit carried paint with alpha t.
+            data[idx] = cellR8[cell];
+            data[idx + 1] = cellG8[cell];
+            data[idx + 2] = cellB8[cell];
+            data[idx + 3] = (t * 255 + 0.5) | 0;
+            continue;
+          }
+          if (a8 === 255 && !alphaLock) {
+            // Opaque destination: the premultiplied volume rule reduces to a
+            // straight colour blend with alpha 1 (alpha byte stays 255).
+            if (mode === 'regular') {
+              const pr0 = data[idx] * MIX_ONE_255;
+              const pg0 = data[idx + 1] * MIX_ONE_255;
+              const pb0 = data[idx + 2] * MIX_ONE_255;
+              const lr0 = cellLR[cell];
+              const lg0 = cellLG[cell];
+              const lb0 = cellLB[cell];
+              data[idx] = toByte(pr0 + (lr0 - pr0) * t);
+              data[idx + 1] = toByte(pg0 + (lg0 - pg0) * t);
+              data[idx + 2] = toByte(pb0 + (lb0 - pb0) * t);
+              continue;
+            }
+            const tq = t >= 1 ? 127 : (t * 128) | 0;
+            const key1 = (data[idx] | (data[idx + 1] << 8) | (data[idx + 2] << 16)) | (tq << 24);
+            const key2 = cellKey2[cell];
+            const mi = (Math.imul(key1 ^ Math.imul(key2, 0x9e3779b1), 0x85ebca6b) >>> 18) & 16383;
+            if (cacheGen[mi] === stamp && cacheK1[mi] === key1 && cacheK2[mi] === key2) {
+              const packed = cacheRgb[mi];
+              data[idx] = packed & 255;
+              data[idx + 1] = (packed >>> 8) & 255;
+              data[idx + 2] = (packed >>> 16) & 255;
+              continue;
+            }
+            const pr = data[idx] * MIX_ONE_255;
+            const pg = data[idx + 1] * MIX_ONE_255;
+            const pb = data[idx + 2] * MIX_ONE_255;
+            const tc = (tq + 0.5) * (1 / 128);
+            mixStraightInto(pr, pg, pb, cellLR[cell], cellLG[cell], cellLB[cell], tc, mode, cfg, MIX_STRAIGHT_OUT);
+            const r8 = toByte(MIX_STRAIGHT_OUT[0]);
+            const g8 = toByte(MIX_STRAIGHT_OUT[1]);
+            const b8 = toByte(MIX_STRAIGHT_OUT[2]);
+            data[idx] = r8;
+            data[idx + 1] = g8;
+            data[idx + 2] = b8;
+            cacheGen[mi] = stamp;
+            cacheK1[mi] = key1;
+            cacheK2[mi] = key2;
+            cacheRgb[mi] = r8 | (g8 << 8) | (b8 << 16);
+            continue;
+          }
+          const pa = a8 * MIX_ONE_255;
+          const pr = data[idx] * MIX_ONE_255;
+          const pg = data[idx + 1] * MIX_ONE_255;
+          const pb = data[idx + 2] * MIX_ONE_255;
+          mixPremultipliedPixel(pr * pa, pg * pa, pb * pa, pa, cellLR[cell], cellLG[cell], cellLB[cell], 1, t, mode, cfg, out);
           const mixedA = out[3];
-          straightR = out[0] / Math.max(mixedA, 1e-5);
-          straightG = out[1] / Math.max(mixedA, 1e-5);
-          straightB = out[2] / Math.max(mixedA, 1e-5);
-          outA = g.alphaLock ? pa : mixedA;
+          const invM = 1 / (mixedA > 1e-5 ? mixedA : 1e-5);
+          const outA = alphaLock ? pa : mixedA;
+          data[idx] = toByte(out[0] * invM);
+          data[idx + 1] = toByte(out[1] * invM);
+          data[idx + 2] = toByte(out[2] * invM);
+          data[idx + 3] = toByte(outA);
         } else {
-          const paintA = g.alphaLock ? t * pa : t;
-          outA = paintA + pa * (1 - paintA);
+          const pa = a8 * MIX_ONE_255;
+          const pr = data[idx] * MIX_ONE_255;
+          const pg = data[idx + 1] * MIX_ONE_255;
+          const pb = data[idx + 2] * MIX_ONE_255;
+          const lr = cellLR[cell];
+          const lg = cellLG[cell];
+          const lb = cellLB[cell];
+          const paintA = alphaLock ? t * pa : t;
+          const outA = paintA + pa * (1 - paintA);
           if (outA <= 1e-5) continue;
-          straightR = (lr * paintA + pr * pa * (1 - paintA)) / outA;
-          straightG = (lg * paintA + pg * pa * (1 - paintA)) / outA;
-          straightB = (lb * paintA + pb * pa * (1 - paintA)) / outA;
-          if (g.alphaLock) outA = pa;
+          const invOut = 1 / outA;
+          const keep = pa * (1 - paintA);
+          data[idx] = toByte((lr * paintA + pr * keep) * invOut);
+          data[idx + 1] = toByte((lg * paintA + pg * keep) * invOut);
+          data[idx + 2] = toByte((lb * paintA + pb * keep) * invOut);
+          data[idx + 3] = toByte(alphaLock ? pa : outA);
         }
-        data[idx] = Math.round(clamp(straightR, 0, 1) * 255);
-        data[idx + 1] = Math.round(clamp(straightG, 0, 1) * 255);
-        data[idx + 2] = Math.round(clamp(straightB, 0, 1) * 255);
-        data[idx + 3] = Math.round(clamp(outA, 0, 1) * 255);
       }
     }
     wctx.putImageData(img, x0, y0);
+
+
   }
 
   /**
@@ -4123,6 +4955,8 @@ export class StudioEngine {
     const H = this.height;
     let radius = effectiveRadius(g.baseSize, pressure, g.pressureSize);
     if (radius < 0.35) return;
+    this.fillMixCoverage(g.style.hardness, g.style.tip);
+    const covLut = this.mixCovLut;
 
     // Deterministic jitter so tests and timelapse replays are reproducible.
     g.stampIndex++;
@@ -4138,89 +4972,108 @@ export class StudioEngine {
     }
 
     /* -------- 1. weighted pick-up from the active layer -------- */
-    const flat = g.style.tip === 'flat';
-    const ang = flat ? (g.style.angle * Math.PI) / 180 : 0;
-    const ca = Math.cos(ang);
-    const sa = Math.sin(ang);
-    const flatness = clamp(g.style.flatness, 0.08, 1);
-    const ex = flat ? Math.abs(ca) * radius + Math.abs(sa) * radius * flatness : radius;
-    const ey = flat ? Math.abs(sa) * radius + Math.abs(ca) * radius * flatness : radius;
-    let x0 = Math.max(0, Math.floor(sx - ex - 1));
-    let y0 = Math.max(0, Math.floor(sy - ey - 1));
-    let x1 = Math.min(W, Math.ceil(sx + ex + 1));
-    let y1 = Math.min(H, Math.ceil(sy + ey + 1));
-    const sel = this.selection;
-    if (sel) {
-      x0 = Math.max(x0, Math.floor(sel.x));
-      y0 = Math.max(y0, Math.floor(sel.y));
-      x1 = Math.min(x1, Math.ceil(sel.x + sel.w));
-      y1 = Math.min(y1, Math.ceil(sel.y + sel.h));
-    }
-
     let pickedR = 0;
     let pickedG = 0;
     let pickedB = 0;
     let pickedA = 0;
-    let pickedAlphaSum = 0;
-    let covSum = 0;
-    if (x1 > x0 && y1 > y0) {
-      const bw = x1 - x0;
-      const bh = y1 - y0;
-      const img = wctx.getImageData(x0, y0, bw, bh);
-      const data = img.data;
-      const hardness = clamp(g.style.hardness, 0, 1);
-      const solid = hardness >= 0.985 ? 1 : hardness * 0.72;
-      const falloffPow = g.style.tip === 'soft' ? 1.65 : 1.35;
-      const texAmt = clamp(g.style.texture, 0, 1);
-      const textured = texAmt > 0.001;
-      for (let yy = 0; yy < bh; yy++) {
-        const docY = y0 + yy;
-        const dy = docY + 0.5 - sy;
-        for (let xx = 0; xx < bw; xx++) {
-          const docX = x0 + xx;
-          if (this.selectionMask && !this.selectionMask[docY * W + docX]) continue;
-          const dx = docX + 0.5 - sx;
-          let lx = dx;
-          let ly = dy;
-          if (flat) {
-            const rx = dx * ca + dy * sa;
-            const ry = -dx * sa + dy * ca;
-            lx = rx;
-            ly = ry / flatness;
-          }
-          const d = Math.sqrt(lx * lx + ly * ly) / radius;
-          if (d >= 1) continue;
-          let cov = hardness >= 0.985 || d <= solid ? 1 : Math.pow(1 - (d - solid) / Math.max(1e-6, 1 - solid), falloffPow);
-          if (cov <= 0.0005) continue;
-          if (textured) cov *= clamp(1 - texAmt * (0.25 + 0.85 * mixerGrain(docX * 0.55, docY * 0.55, seed)), 0, 1);
-          covSum += cov;
-          const idx = (yy * bw + xx) * 4;
-          const pa = data[idx + 3] / 255;
-          pickedAlphaSum += pa * cov;
-          if (pa <= 0.004) continue;
-          const w = cov * pa;
-          pickedR += (data[idx] / 255) * w;
-          pickedG += (data[idx + 1] / 255) * w;
-          pickedB += (data[idx + 2] / 255) * w;
-          pickedA += w;
-        }
-      }
-    }
-    if (pickedA > 1e-5) {
-      pickedR /= pickedA;
-      pickedG /= pickedA;
-      pickedB /= pickedA;
-    }
-    pickedA = covSum > 1e-6 ? pickedAlphaSum / covSum : 0;
-
-    // Sample All Layers: the pick-up colour comes from the merged artwork.
+    let sampledComposite = false;
     if (settings.sampleAllLayers && !g.erase) {
       const sample = this.sampleCompositePoint({ x: sx, y: sy });
       if (sample.a > 0.004) {
-        pickedR = sample.r / 255;
-        pickedG = sample.g / 255;
-        pickedB = sample.b / 255;
+        pickedR = sample.r * MIX_ONE_255;
+        pickedG = sample.g * MIX_ONE_255;
+        pickedB = sample.b * MIX_ONE_255;
         pickedA = sample.a;
+        sampledComposite = true;
+      }
+    }
+    if (!sampledComposite) {
+      const flat = g.style.tip === 'flat';
+      const ang = flat ? (g.style.angle * Math.PI) / 180 : 0;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      const flatness = clamp(g.style.flatness, 0.08, 1);
+      const invFlat = 1 / flatness;
+      const ex = flat ? Math.abs(ca) * radius + Math.abs(sa) * radius * flatness : radius;
+      const ey = flat ? Math.abs(sa) * radius + Math.abs(ca) * radius * flatness : radius;
+      let x0 = Math.max(0, Math.floor(sx - ex - 1));
+      let y0 = Math.max(0, Math.floor(sy - ey - 1));
+      let x1 = Math.min(W, Math.ceil(sx + ex + 1));
+      let y1 = Math.min(H, Math.ceil(sy + ey + 1));
+      const sel = this.selection;
+      if (sel) {
+        x0 = Math.max(x0, Math.floor(sel.x));
+        y0 = Math.max(y0, Math.floor(sel.y));
+        x1 = Math.min(x1, Math.ceil(sel.x + sel.w));
+        y1 = Math.min(y1, Math.ceil(sel.y + sel.h));
+      }
+      if (x1 > x0 && y1 > y0) {
+        const bw = x1 - x0;
+        const bh = y1 - y0;
+        const img = wctx.getImageData(x0, y0, bw, bh);
+        const data = img.data;
+        const texAmt = clamp(g.style.texture, 0, 1);
+        const textured = texAmt > 0.001;
+        const selMask = this.selectionMask;
+        const invR2 = 1 / (radius * radius);
+        // Large footprints are sampled on a coarse grid (about 15 taps across
+        // the diameter); colour averages are indistinguishable and this cuts
+        // pick-up work by an order of magnitude for big brushes.
+        const stride = radius >= 10 ? Math.max(1, Math.floor(radius / 7)) : 1;
+        const grainLut = getMixGrainLut();
+        const grainOx = (seed * 13) & 255;
+        const grainOy = (seed * 7) & 255;
+        let covSum = 0;
+        let pickedAlphaSum = 0;
+        let wr = 0;
+        let wg = 0;
+        let wb = 0;
+        let wa = 0;
+        for (let yy = 0; yy < bh; yy += stride) {
+          const docY = y0 + yy;
+          const dy = docY + 0.5 - sy;
+          const gyi = (((docY * 0.55) | 0) + grainOy) & 255;
+          const grainShift = gyi << 8;
+          for (let xx = 0; xx < bw; xx += stride) {
+            const docX = x0 + xx;
+            if (selMask && !selMask[docY * W + docX]) continue;
+            const dx = docX + 0.5 - sx;
+            let lx = dx;
+            let ly = dy;
+            if (flat) {
+              const rx = dx * ca + dy * sa;
+              const ry = -dx * sa + dy * ca;
+              lx = rx;
+              ly = ry * invFlat;
+            }
+            const q = (lx * lx + ly * ly) * invR2;
+            if (q >= 1) continue;
+            let cov = covLut[(q * COV_LUT_SIZE) | 0];
+            if (cov <= 0.0005) continue;
+            if (textured) {
+              const gr = grainLut[((((docX * 0.55) | 0) + grainOx) & 255) | grainShift];
+              const tc = 1 - texAmt * (0.25 + 0.85 * gr);
+              if (tc <= 0) continue;
+              cov *= tc;
+            }
+            covSum += cov;
+            const idx = (yy * bw + xx) * 4;
+            const pa = data[idx + 3] * MIX_ONE_255;
+            pickedAlphaSum += pa * cov;
+            if (pa <= 0.004) continue;
+            const w = cov * pa;
+            wr += data[idx] * MIX_ONE_255 * w;
+            wg += data[idx + 1] * MIX_ONE_255 * w;
+            wb += data[idx + 2] * MIX_ONE_255 * w;
+            wa += w;
+          }
+        }
+        if (wa > 1e-5) {
+          pickedR = wr / wa;
+          pickedG = wg / wa;
+          pickedB = wb / wa;
+        }
+        pickedA = covSum > 1e-6 ? pickedAlphaSum / covSum : 0;
       }
     }
 
@@ -4229,13 +5082,13 @@ export class StudioEngine {
     const dist = s.hasLast ? Math.hypot(sx - s.lastX, sy - s.lastY) : 0;
     const pickupRate = mixerPickupRate(dist, diameter, settings, !s.hasLast);
     const retention = s.hasLast ? mixerLoadRetention(dist, diameter, settings) : 1;
-    const oldA = clamp(s.carriedA * retention, 0, 1);
+    const oldA = clamp01(s.carriedA * retention);
     let newR = s.carriedR;
     let newG = s.carriedG;
     let newB = s.carriedB;
     let newA = oldA;
     if (pickedA > 0.001 && pickupRate > 0.0005) {
-      const mixAmt = clamp(settings.mix / 100, 0, 1);
+      const mixAmt = clamp(settings.mix, 0, 100) / 100;
       const tPick = clamp(pickupRate * mixAmt, 0, 1);
       const cfg = { perceptualStrength: settings.perceptual / 100, hueBlend: settings.hueBlend / 100 };
       const out = MIX_PIXEL_OUT;
@@ -4255,17 +5108,18 @@ export class StudioEngine {
       );
       const mixedA = out[3];
       if (mixedA > 1e-5) {
-        newR = out[0] / mixedA;
-        newG = out[1] / mixedA;
-        newB = out[2] / mixedA;
+        const invM = 1 / mixedA;
+        newR = out[0] * invM;
+        newG = out[1] * invM;
+        newB = out[2] * invM;
       }
       const gain = pickupRate * pickedA * (1 - oldA);
-      newA = clamp(mixedA + gain, 0, 1);
+      newA = clamp01(mixedA + gain);
     }
-    s.carriedR = clamp(newR, 0, 1);
-    s.carriedG = clamp(newG, 0, 1);
-    s.carriedB = clamp(newB, 0, 1);
-    s.carriedA = clamp(newA, 0, 1);
+    s.carriedR = clamp01(newR);
+    s.carriedG = clamp01(newG);
+    s.carriedB = clamp01(newB);
+    s.carriedA = clamp01(newA);
     s.lastX = sx;
     s.lastY = sy;
     s.hasLast = true;
@@ -4277,9 +5131,9 @@ export class StudioEngine {
       s.emittedMix = true;
       s.lastMixEmit = now;
       this.callbacks.onMixColor?.({
-        r: Math.round(clamp(s.carriedR, 0, 1) * 255),
-        g: Math.round(clamp(s.carriedG, 0, 1) * 255),
-        b: Math.round(clamp(s.carriedB, 0, 1) * 255),
+        r: Math.round(clamp01(s.carriedR) * 255),
+        g: Math.round(clamp01(s.carriedG) * 255),
+        b: Math.round(clamp01(s.carriedB) * 255),
         a: clamp(0.35 + 0.65 * s.carriedA, 0.2, 1),
       });
     }
@@ -4476,6 +5330,53 @@ export class StudioEngine {
 
   /* ---------------- Blur brush ---------------- */
 
+  /**
+   * Build a full-layer Gaussian-style blur once per Blur stroke. Canvas 2D
+   * filter blur runs in the browser's native raster pipeline (often GPU/Skia
+   * accelerated), so per-dab work becomes a few cheap composited draws instead
+   * of read-modify-write pixel loops. A thin replicated border keeps edge
+   * pixels clamped like the previous box-blur implementation.
+   */
+  private buildBlurredSource(source: HTMLCanvasElement, kernelRadius: number): HTMLCanvasElement {
+    const W = this.width;
+    const H = this.height;
+    const out = makeCanvas(W, H);
+    const octx = out.getContext('2d')!;
+    const sigma = Math.max(0.5, kernelRadius * 0.82);
+    let filtered = false;
+    if ('filter' in octx) {
+      try {
+        const pad = Math.min(96, Math.ceil(3 * sigma) + 2);
+        const padded = makeCanvas(W + pad * 2, H + pad * 2);
+        const pctx = padded.getContext('2d')!;
+        // Center image plus replicated edge strips/corners.
+        pctx.drawImage(source, pad, pad);
+        pctx.drawImage(source, 0, 0, 1, H, 0, pad, pad, H);
+        pctx.drawImage(source, W - 1, 0, 1, H, W + pad, pad, pad, H);
+        pctx.drawImage(source, 0, 0, W, 1, pad, 0, W, pad);
+        pctx.drawImage(source, 0, H - 1, W, 1, pad, H + pad, W, pad);
+        pctx.drawImage(source, 0, 0, 1, 1, 0, 0, pad, pad);
+        pctx.drawImage(source, W - 1, 0, 1, 1, W + pad, 0, pad, pad);
+        pctx.drawImage(source, 0, H - 1, 1, 1, 0, H + pad, pad, pad);
+        pctx.drawImage(source, W - 1, H - 1, 1, 1, W + pad, H + pad, pad, pad);
+        octx.filter = `blur(${sigma.toFixed(2)}px)`;
+        filtered = octx.filter !== 'none';
+        if (filtered) octx.drawImage(padded, -pad, -pad);
+        octx.filter = 'none';
+      } catch {
+        filtered = false;
+      }
+    }
+    if (!filtered) {
+      // Fallback for browsers without Canvas 2D filter blur.
+      octx.filter = 'none';
+      const data = source.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, W, H);
+      data.data.set(blurRgba(data.data, W, H, kernelRadius, 2));
+      octx.putImageData(data, 0, 0);
+    }
+    return out;
+  }
+
   private startBlurGesture(e: PointerEvent, pt: Point, layer: InternalLayer) {
     if (layer.locked) {
       this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to blur.', 'info');
@@ -4485,6 +5386,28 @@ export class StudioEngine {
     const original = layer.canvas;
     const working = cloneCanvas(original);
     layer.canvas = working;
+    const size = this.blur.size;
+    const strength = clamp(this.blur.strength, 0.05, 1);
+    const r = Math.max(2, size / 2);
+    const kernelRadius = clamp(Math.round(r * (0.14 + strength * 0.42)), 1, 32);
+    const blurSource = this.buildBlurredSource(original, kernelRadius);
+    // Tiny alpha proxy: lets dabs in empty regions skip compositing entirely
+    // and keeps blank-canvas strokes out of history without reading pixels.
+    const pw = Math.max(8, Math.min(128, Math.round(this.width / 12)));
+    const ph = Math.max(8, Math.min(96, Math.round(this.height / 12)));
+    const proxy = makeCanvas(pw, ph);
+    const pctx = proxy.getContext('2d', { willReadFrequently: true })!;
+    pctx.imageSmoothingEnabled = true;
+    pctx.drawImage(blurSource, 0, 0, pw, ph);
+    const pdata = pctx.getImageData(0, 0, pw, ph).data;
+    const proxyAlphas = new Uint8Array(pw * ph);
+    let hasAny = false;
+    for (let i = 0, p = 3; i < proxyAlphas.length; i++, p += 4) {
+      const a = pdata[p];
+      proxyAlphas[i] = a;
+      if (a > 0) hasAny = true;
+    }
+    const scratch = makeCanvas(Math.ceil(size) + 6, Math.ceil(size) + 6);
     const g: BlurGesture = {
       kind: 'blur',
       pointerId: e.pointerId,
@@ -4493,11 +5416,15 @@ export class StudioEngine {
       layer,
       original,
       working,
+      blurSource,
+      scratch,
+      proxyAlphas: hasAny ? proxyAlphas : null,
+      proxyW: pw,
+      proxyH: ph,
       last: { ...pt },
       carry: 0,
-      size: this.blur.size,
-      strength: clamp(this.blur.strength, 0.05, 1),
-      dabIndex: 0,
+      size,
+      strength,
       changed: false,
     };
     this.gesture = g;
@@ -4505,23 +5432,40 @@ export class StudioEngine {
     this.requestRender();
   }
 
+  /** True when the pre-blurred source has any visible alpha under this dab. */
+  private blurRegionHasContent(g: BlurGesture, x: number, y: number, r: number): boolean {
+    if (!g.proxyAlphas) return false;
+    const W = this.width;
+    const H = this.height;
+    const px0 = clamp(Math.floor(((x - r) / W) * g.proxyW), 0, g.proxyW - 1);
+    const px1 = clamp(Math.floor(((x + r) / W) * g.proxyW), 0, g.proxyW - 1);
+    const py0 = clamp(Math.floor(((y - r) / H) * g.proxyH), 0, g.proxyH - 1);
+    const py1 = clamp(Math.floor(((y + r) / H) * g.proxyH), 0, g.proxyH - 1);
+    for (let yy = py0; yy <= py1; yy++) {
+      const row = yy * g.proxyW;
+      for (let xx = px0; xx <= px1; xx++) {
+        if (g.proxyAlphas[row + xx] > 0) return true;
+      }
+    }
+    return false;
+  }
+
   /**
-   * Soften one dab footprint. A box-blurred crop of the current layer is
-   * blended back through a feathered circular falloff so the brush behaves
-   * like a localized Gaussian blur rather than a smear.
+   * Composite one feathered dab of the pre-blurred source over the working
+   * layer. The blur is computed once per stroke; each dab only crops the
+   * blurred source, applies a soft radial coverage mask, and draws it with
+   * canvas compositing (source-atop when alpha lock is on, clipped to the
+   * active selection). No pixel readback happens during the drag.
    */
   private blurDabAt(g: BlurGesture, x: number, y: number) {
-    const wctx = g.working.getContext('2d', { willReadFrequently: true })!;
     const W = this.width;
     const H = this.height;
     const r = Math.max(2, g.size / 2);
-    const softness = clamp(g.strength, 0.05, 1);
-    const blurRadius = clamp(Math.round(r * (0.14 + softness * 0.42)), 1, 32);
-    const ex = r + blurRadius;
-    let x0 = Math.max(0, Math.floor(x - ex));
-    let y0 = Math.max(0, Math.floor(y - ex));
-    let x1 = Math.min(W, Math.ceil(x + ex));
-    let y1 = Math.min(H, Math.ceil(y + ex));
+    if (!this.blurRegionHasContent(g, x, y, r)) return;
+    let x0 = Math.max(0, Math.floor(x - r));
+    let y0 = Math.max(0, Math.floor(y - r));
+    let x1 = Math.min(W, Math.ceil(x + r));
+    let y1 = Math.min(H, Math.ceil(y + r));
     const sel = this.selection;
     if (sel) {
       x0 = Math.max(x0, Math.floor(sel.x));
@@ -4532,52 +5476,43 @@ export class StudioEngine {
     if (x1 <= x0 || y1 <= y0) return;
     const bw = x1 - x0;
     const bh = y1 - y0;
-    const img = wctx.getImageData(x0, y0, bw, bh);
-    const data = img.data;
-    const blurred = blurRgba(data, bw, bh, blurRadius, 2);
-    const inner = r * 0.06;
-    const softStart = r * 0.42;
-    let touched = false;
-    for (let yy = 0; yy < bh; yy++) {
-      const docY = y0 + yy;
-      const dy = docY + 0.5 - y;
-      for (let xx = 0; xx < bw; xx++) {
-        const docX = x0 + xx;
-        const dx = docX + 0.5 - x;
-        const d = Math.sqrt(dx * dx + dy * dy);
-        if (d >= r) continue;
-        if (sel && !this.isPixelSelected(docX, docY)) continue;
-        const idx = (yy * bw + xx) * 4;
-        // Smooth feather from a strong centre to a gentle rim.
-        const edge = d <= softStart ? 1 : Math.max(0, 1 - (d - softStart) / Math.max(0.001, r - softStart));
-        const cov = Math.pow(edge, 1.6);
-        const cov2 = d <= inner ? 1 : cov;
-        const t = clamp(cov2 * softness * 0.68, 0, 1);
-        if (t <= 0.0005) continue;
-        const a0 = data[idx + 3];
-        if (a0 === 0 && blurred[idx + 3] === 0) continue;
-        if (g.layer.alphaLock) {
-          // Keep the original alpha silhouette exactly.
-          data[idx] = Math.round(data[idx] + (blurred[idx] - data[idx]) * t);
-          data[idx + 1] = Math.round(data[idx + 1] + (blurred[idx + 1] - data[idx + 1]) * t);
-          data[idx + 2] = Math.round(data[idx + 2] + (blurred[idx + 2] - data[idx + 2]) * t);
-        } else {
-          data[idx] = Math.round(data[idx] + (blurred[idx] - data[idx]) * t);
-          data[idx + 1] = Math.round(data[idx + 1] + (blurred[idx + 1] - data[idx + 1]) * t);
-          data[idx + 2] = Math.round(data[idx + 2] + (blurred[idx + 2] - data[idx + 2]) * t);
-          data[idx + 3] = Math.round(data[idx + 3] + (blurred[idx + 3] - data[idx + 3]) * t);
-        }
-        touched = true;
-      }
+    const sctx = g.scratch.getContext('2d')!;
+    if (g.scratch.width < bw + 2 || g.scratch.height < bh + 2) {
+      g.scratch.width = Math.max(g.scratch.width, bw + 2);
+      g.scratch.height = Math.max(g.scratch.height, bh + 2);
     }
-    if (touched) {
-      wctx.putImageData(img, x0, y0);
-      g.changed = true;
-    }
+    sctx.setTransform(1, 0, 0, 1, 0, 0);
+    sctx.globalCompositeOperation = 'source-over';
+    sctx.globalAlpha = 1;
+    sctx.clearRect(0, 0, g.scratch.width, g.scratch.height);
+    sctx.imageSmoothingEnabled = true;
+    sctx.drawImage(g.blurSource, x0, y0, bw, bh, 0, 0, bw, bh);
+    // Feathered radial coverage matching the previous smooth falloff.
+    const lx = x - x0;
+    const ly = y - y0;
+    const grad = sctx.createRadialGradient(lx, ly, 0, lx, ly, r);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.42, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.58, 'rgba(255,255,255,0.74)');
+    grad.addColorStop(0.74, 'rgba(255,255,255,0.36)');
+    grad.addColorStop(0.88, 'rgba(255,255,255,0.12)');
+    grad.addColorStop(1, 'rgba(255,255,255,0)');
+    sctx.globalCompositeOperation = 'destination-in';
+    sctx.fillStyle = grad;
+    sctx.fillRect(0, 0, bw, bh);
+
+    const wctx = g.working.getContext('2d')!;
+    wctx.save();
+    wctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (this.selection) this.clipSelection(wctx);
+    wctx.globalAlpha = clamp(g.strength * 0.68, 0.01, 1);
+    wctx.globalCompositeOperation = g.layer.alphaLock ? 'source-atop' : 'source-over';
+    wctx.drawImage(g.scratch, 0, 0, bw, bh, x0, y0, bw, bh);
+    wctx.restore();
+    g.changed = true;
   }
 
   private blurDab(g: BlurGesture, x: number, y: number) {
-    g.dabIndex++;
     const transforms = symmetryTransforms(this.symmetryMode, this.symmetryCount);
     transforms.forEach((t, i) => {
       const p = i === 0 ? { x, y } : symmetryPoint(t, this.width, this.height, x, y);
@@ -5363,8 +6298,19 @@ export class StudioEngine {
       const layer = this.createBlankLayer(cleanName);
       drawImported(layer.canvas);
       if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
-      const idx = frame.layers.findIndex((l) => l.id === frame.activeLayerId);
-      frame.layers.splice(idx + 1, 0, layer);
+      const tree = this.buildLayerTree(frame);
+      const active = frame.layers.find((l) => l.id === frame.activeLayerId);
+      if (active && this.isFolder(active)) {
+        active.collapsed = false;
+        layer.parentId = active.id;
+        const end = this.subtreeEndIndex(frame, tree, active);
+        frame.layers.splice(end + 1, 0, layer);
+      } else if (active) {
+        layer.parentId = active.parentId ?? null;
+        frame.layers.splice(frame.layers.indexOf(active) + 1, 0, layer);
+      } else {
+        frame.layers.push(layer);
+      }
       frame.activeLayerId = layer.id;
       this.clearSelectionState();
       this.ghostKey = '';
@@ -5581,10 +6527,33 @@ export class StudioEngine {
 
   private async frameToData(frame: InternalFrame): Promise<ProjectFrameData> {
     const layers: ProjectLayerData[] = [];
+    const hierarchy = this.frameHasFolders(frame);
     let activeIndex = 0;
     for (let i = 0; i < frame.layers.length; i++) {
       const l = frame.layers[i];
       if (l.id === frame.activeLayerId) activeIndex = i;
+      const extra = hierarchy
+        ? {
+            id: l.id,
+            kind: (this.isFolder(l) ? 'folder' : 'layer') as LayerKind,
+            parentId: l.parentId ?? null,
+            collapsed: this.isFolder(l) ? l.collapsed === true : false,
+          }
+        : {};
+      if (this.isFolder(l)) {
+        layers.push({
+          name: l.name,
+          visible: l.visible,
+          opacity: l.opacity,
+          blendMode: l.blendMode,
+          locked: l.locked,
+          alphaLock: l.alphaLock,
+          clipping: l.clipping,
+          png: '',
+          ...extra,
+        });
+        continue;
+      }
       const blob = await canvasToBlob(l.canvas, 'image/png');
       layers.push({
         name: l.name,
@@ -5595,25 +6564,37 @@ export class StudioEngine {
         alphaLock: l.alphaLock,
         clipping: l.clipping,
         png: await blobToDataUrl(blob),
+        ...extra,
       });
     }
     return { layers, activeLayerIndex: activeIndex };
   }
 
   private async decodeFrameData(df: ProjectFrameData | undefined, w: number, h: number): Promise<InternalFrame> {
+    const raw = Array.isArray(df?.layers) ? df!.layers.slice(0, 96) : [];
     const layers: InternalLayer[] = [];
-    for (const dl of Array.isArray(df?.layers) ? df!.layers.slice(0, 64) : []) {
-      const canvas = makeCanvas(w, h);
-      if (dl.png) {
+    const serializedIds: (string | null)[] = [];
+    const serializedParents: (string | null)[] = [];
+    const idMap = new Map<string, string>();
+    for (const dl of raw) {
+      if (!dl || typeof dl !== 'object') continue;
+      const folder = dl.kind === 'folder';
+      const canvas = folder ? makeCanvas(1, 1) : makeCanvas(w, h);
+      if (!folder && dl.png) {
         const blob = await dataUrlToBlob(dl.png);
         const img = await decodeBlob(blob);
         canvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
         if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
       }
       const rawOpacity = Number(dl.opacity);
+      const nid = uid('ly');
+      const sid = typeof dl.id === 'string' && dl.id ? dl.id : null;
+      if (sid) idMap.set(sid, nid);
+      serializedIds.push(sid);
+      serializedParents.push(typeof dl.parentId === 'string' && dl.parentId ? dl.parentId : null);
       layers.push({
-        id: uid('ly'),
-        name: String(dl.name || 'Layer').slice(0, 48),
+        id: nid,
+        name: String(dl.name || (folder ? 'Folder' : 'Layer')).slice(0, 48),
         visible: dl.visible !== false,
         opacity: clamp(Number.isFinite(rawOpacity) ? rawOpacity : 1, 0, 1),
         blendMode: (BLEND_MODES.some((b) => b.id === dl.blendMode) ? dl.blendMode : 'source-over') as BlendMode,
@@ -5621,7 +6602,25 @@ export class StudioEngine {
         alphaLock: !!dl.alphaLock,
         clipping: !!dl.clipping,
         canvas,
+        kind: folder ? 'folder' : 'layer',
+        parentId: null,
+        collapsed: folder ? dl.collapsed === true : false,
       });
+    }
+    if (layers.length) {
+      // Remap serialized parent ids to the fresh ids; drop parent links that
+      // reference missing layers or plain (non-folder) layers.
+      const byId = new Map(layers.map((l) => [l.id, l]));
+      layers.forEach((l, i) => {
+        const sp = serializedParents[i];
+        const pid = sp ? idMap.get(sp) : undefined;
+        const parent = pid ? byId.get(pid) : undefined;
+        l.parentId = parent && parent.id !== l.id && this.isFolder(parent) ? parent.id : null;
+      });
+      // Break any cycles and normalise preorder by rebuilding the tree once.
+      const normalized = this.buildLayerTree({ id: 'decode', layers, activeLayerId: layers[0].id });
+      const flat = this.flattenLayerTree(normalized.roots);
+      layers.splice(0, layers.length, ...flat);
     }
     if (!layers.length) {
       layers.push({
@@ -5634,6 +6633,9 @@ export class StudioEngine {
         alphaLock: false,
         clipping: false,
         canvas: makeCanvas(w, h),
+        kind: 'layer',
+        parentId: null,
+        collapsed: false,
       });
     }
     const ai = clamp(Math.round(Number(df?.activeLayerIndex) || 0), 0, layers.length - 1);

@@ -13,20 +13,21 @@ interface ShortcutRow {
 
 const CANVAS_KEYS: ShortcutRow[] = [
   { keys: 'Two Fingers', label: 'Move canvas (touch drag)' },
-  { keys: 'Two Fingers', label: 'Zoom canvas (touch pinch · mouse wheel)' },
+  { keys: 'Two Fingers', label: 'Zoom canvas (touch pinch or mouse wheel)' },
   { keys: 'Two Fingers', label: 'Rotate canvas (touch circle)' },
   { keys: 'Two Fingers', label: 'Undo (touch tap)' },
   { keys: 'Three Fingers', label: 'Redo (touch tap)' },
   { keys: 'Long Press', label: 'Quick Eyedropper with Brush (touch)' },
-  { keys: 'Second Finger', label: 'Cancel the current drawing (touch)' },
+  { keys: 'Second Finger', label: 'Cancel the current drawing or lasso (touch)' },
   { keys: 'Space + Drag', label: 'Move canvas' },
   { keys: 'Alt + Space + Drag  or  Z + Drag', label: 'Zoom canvas (mouse: wheel)' },
   { keys: 'Shift + Space + Drag  or  R + Drag', label: 'Rotate canvas (mouse: Shift + wheel)' },
-  { keys: 'Ctrl + Alt + Drag', label: 'Change brush size' },
+  { keys: 'Ctrl + Alt + Drag', label: 'Change brush, eraser, smudge or blur size' },
   { keys: 'Right Click', label: 'Quick Eyedropper while drawing' },
   { keys: '[  /  ]', label: 'Shrink / enlarge brush' },
-  { keys: '0', label: 'Fit canvas to screen' },
-  { keys: '1', label: 'Reset zoom to 100%' },
+  { keys: '+  /  -', label: 'Zoom in / zoom out' },
+  { keys: 'Ctrl + 0  /  Ctrl + 1', label: 'Fit canvas / 100% zoom' },
+  { keys: '0  /  1', label: 'Fit canvas / reset zoom to 100%' },
 ];
 
 const TOOL_KEYS: ShortcutRow[] = [
@@ -43,6 +44,7 @@ const TOOL_KEYS: ShortcutRow[] = [
   { keys: 'L', label: 'Freehand lasso select' },
   { keys: 'H', label: 'Pan' },
   { keys: 'X', label: 'Swap primary & secondary color' },
+  { keys: 'D', label: 'Reset to black primary / white secondary' },
 ];
 
 const EDIT_KEYS: ShortcutRow[] = [
@@ -55,16 +57,31 @@ const EDIT_KEYS: ShortcutRow[] = [
   { keys: 'Ctrl + D', label: 'Deselect' },
   { keys: 'Delete / BackSpace', label: 'Clear selected pixels' },
   { keys: 'Esc', label: 'Close / cancel / deselect' },
+  { keys: 'Ctrl + S', label: 'Save to My Gallery (on this device)' },
+  { keys: 'Ctrl + Shift + S', label: 'Download a .f2d project file' },
+  { keys: 'Ctrl + N', label: 'New artwork dialog' },
+];
+
+const LAYER_KEYS: ShortcutRow[] = [
+  { keys: 'Ctrl + Shift + N', label: 'New layer (inside selected folder or above active layer)' },
+  { keys: 'Ctrl + J', label: 'Duplicate active layer or folder' },
+  { keys: 'Ctrl + E', label: 'Merge active layer down' },
+  { keys: 'Ctrl + G', label: 'Group active layer or folder in a new folder' },
+  { keys: 'Ctrl + Shift + G', label: 'Ungroup active folder' },
+  { keys: 'Ctrl + ]  /  Ctrl + [', label: 'Move layer or folder up / down' },
+  { keys: 'Ctrl + Shift + ]  /  Ctrl + Shift + [', label: 'Bring to front / send to back' },
+  { keys: 'Alt + ]  /  Alt + [', label: 'Select layer above / below (also PageUp / PageDown)' },
+  { keys: 'Long Press + Drag', label: 'Reorder layers by touch and hold (or drag the grip)' },
 ];
 
 const STUDIO_KEYS: ShortcutRow[] = [
-  { keys: 'Ctrl + S', label: 'Save to My Gallery (on this device)' },
   { keys: 'Shift + /', label: 'Show this shortcut list' },
   { keys: 'P', label: 'Play / pause animation' },
   { keys: 'O', label: 'Toggle onion skin (Animate)' },
-  { keys: '← / →', label: 'Previous / next animation frame' },
+  { keys: '←  /  →', label: 'Previous / next animation frame' },
   { keys: 'Tab  /  Shift + Tab', label: 'Move focus between controls' },
   { keys: 'Enter', label: 'Confirm dialog / action' },
+  { keys: 'Esc', label: 'Close dialog / cancel / deselect' },
 ];
 
 const LAYER_TIMELINE_KEYS: ShortcutRow[] = [
@@ -72,7 +89,7 @@ const LAYER_TIMELINE_KEYS: ShortcutRow[] = [
   { keys: 'F7', label: 'Insert blank keyframe' },
   { keys: 'Shift + F6', label: 'Clear keyframe (cell holds the previous drawing)' },
   { keys: 'F5', label: 'Insert frame column after the playhead' },
-  { keys: 'Double Click', label: 'Held or empty cell → insert a keyframe there' },
+  { keys: 'Double Click', label: 'Held or empty cell - insert a keyframe there' },
 ];
 
 function Keys({ keys }: { keys: string }) {
@@ -136,12 +153,13 @@ export function ShortcutsModal() {
     >
       <div className="shortcuts-grid shortcuts-grid-two">
         <div className="shortcut-col">
-          <ShortcutList title="Canvas gestures" rows={CANVAS_KEYS} />
+          <ShortcutList title="Canvas gestures & view" rows={CANVAS_KEYS} />
           <ShortcutList title="Edit & selection" rows={EDIT_KEYS} />
-          <ShortcutList title="Layer timeline (Animate → Layers)" rows={LAYER_TIMELINE_KEYS} />
+          <ShortcutList title="Layers & folders" rows={LAYER_KEYS} />
+          <ShortcutList title="Layer timeline (Animate > Layers)" rows={LAYER_TIMELINE_KEYS} />
         </div>
         <div className="shortcut-col">
-          <ShortcutList title="Tools & brushes" rows={TOOL_KEYS} />
+          <ShortcutList title="Tools & colors" rows={TOOL_KEYS} />
           <ShortcutList title="Studio & animation" rows={STUDIO_KEYS} />
         </div>
       </div>

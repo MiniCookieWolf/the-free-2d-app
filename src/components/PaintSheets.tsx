@@ -7,9 +7,14 @@ import {
   Copy,
   Download,
   Droplets,
+  ChevronRight,
   Eye,
   EyeOff,
   Film,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  GripVertical,
   Image as ImageIcon,
   Info,
   Keyboard,
@@ -28,7 +33,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { engine } from '../bridge';
 import { BRUSH_PRESETS } from '../engine/brushes';
 import { mixColorRgb, resolveMixer } from '../engine/colorMix';
@@ -45,6 +51,7 @@ import {
   type ColorMixingMode,
   type FilterId,
   type FilterParams,
+  type LayerInfo,
   type MixerSettings,
 } from '../engine/types';
 import { saveCurrentToGallery } from '../galleryService';
@@ -884,11 +891,110 @@ function LayerAction({
   );
 }
 
+type LayerDropPosition = 'above' | 'below' | 'inside' | 'top' | 'bottom';
+
+interface LayerDragState {
+  sourceId: string;
+  sourceName: string;
+  sourceFolder: boolean;
+  pointerType: string;
+  targetId: string | null;
+  position: LayerDropPosition;
+  valid: boolean;
+}
+
+interface PendingLayerHold {
+  timer: number;
+  pointerId: number;
+  sourceId: string;
+  pointerType: string;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+}
+
+function layerParentChain(layers: LayerInfo[]): Map<string, string | null> {
+  const map = new Map<string, string | null>();
+  for (const l of layers) map.set(l.id, l.parentId);
+  return map;
+}
+
+function isLayerDescendant(layers: LayerInfo[], id: string, ancestorId: string, parents = layerParentChain(layers)): boolean {
+  let cur = parents.get(id) ?? null;
+  let guard = 0;
+  while (cur && guard++ < 64) {
+    if (cur === ancestorId) return true;
+    cur = parents.get(cur) ?? null;
+  }
+  return false;
+}
+
+/** Resolve the visual drop target/position for a pointer over the layer cards. */
+function computeLayerDrop(
+  layers: LayerInfo[],
+  list: HTMLElement | null,
+  sourceId: string,
+  clientX: number,
+  clientY: number,
+): { targetId: string | null; position: LayerDropPosition; valid: boolean } {
+  if (!list) return { targetId: null, position: 'top', valid: false };
+  const cards = Array.from(list.querySelectorAll<HTMLElement>('.pst-layer-card')).filter((c) => !c.classList.contains('is-drag-ghost'));
+  if (!cards.length) return { targetId: null, position: 'top', valid: false };
+  const parents = layerParentChain(layers);
+  let hit: HTMLElement | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const c of cards) {
+    const r = c.getBoundingClientRect();
+    const cx = Math.max(r.left, Math.min(r.right, clientX));
+    const cy = Math.max(r.top, Math.min(r.bottom, clientY));
+    const dx = clientX - cx;
+    const dy = clientY - cy;
+    const dist = dx * dx + dy * dy;
+    if (dist === 0) {
+      hit = c;
+      break;
+    }
+    // Prefer cards closest to the pointer, weighting vertical distance more.
+    const weighted = dx * dx * 0.35 + dy * dy;
+    if (weighted < bestDist) {
+      bestDist = weighted;
+      hit = c;
+    }
+  }
+  if (!hit) return { targetId: null, position: 'top', valid: false };
+  const r = hit.getBoundingClientRect();
+  const targetId = hit.dataset.layerId ?? null;
+  const targetFolder = hit.dataset.folder === '1';
+  if (!targetId) return { targetId: null, position: 'top', valid: false };
+  const rel = r.height > 0 ? Math.max(0, Math.min(1, (clientY - r.top) / r.height)) : 0.5;
+  let position: LayerDropPosition;
+  if (targetFolder) {
+    // A folder row has three drop zones: top edge (above), middle (inside), bottom edge (below).
+    position = rel < 0.28 ? 'above' : rel > 0.72 ? 'below' : 'inside';
+  } else {
+    position = rel < 0.5 ? 'above' : 'below';
+  }
+  if (targetId === sourceId) return { targetId, position, valid: false };
+  // A folder cannot be dropped into/next to one of its own descendants.
+  const valid = !isLayerDescendant(layers, targetId, sourceId, parents);
+  return { targetId, position, valid };
+}
+
 function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exclude<SheetId, null>) => void }) {
   const doc = useStudio((s) => s.doc);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [drag, setDrag] = useState<LayerDragState | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const ghostRef = useRef<HTMLDivElement>(null);
+  const docRef = useRef(doc);
+  docRef.current = doc;
+  const pendingRef = useRef<PendingLayerHold | null>(null);
+  const dragRef = useRef<{ state: LayerDragState; pointerId: number; x: number; y: number } | null>(null);
+  const scrollRafRef = useRef(0);
+  const suppressClickUntilRef = useRef(0);
 
   useEffect(() => {
     if (renamingId) {
@@ -897,14 +1003,207 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
     }
   }, [renamingId]);
 
+  const cancelPendingHold = () => {
+    const p = pendingRef.current;
+    if (!p) return;
+    window.clearTimeout(p.timer);
+    pendingRef.current = null;
+  };
+
+  const stopAutoScroll = () => {
+    if (scrollRafRef.current) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = 0;
+    }
+  };
+
+  const refreshDragTarget = (clientX: number, clientY: number) => {
+    const d = dragRef.current;
+    const currentDoc = docRef.current;
+    if (!d || !currentDoc) return;
+    d.x = clientX;
+    d.y = clientY;
+    if (ghostRef.current) ghostRef.current.style.transform = `translate3d(${clientX + 14}px, ${clientY + 14}px, 0)`;
+    const drop = computeLayerDrop(currentDoc.layers, listRef.current, d.state.sourceId, clientX, clientY);
+    const st = d.state;
+    if (st.targetId !== drop.targetId || st.position !== drop.position || st.valid !== drop.valid) {
+      d.state = { ...st, ...drop };
+      setDrag(d.state);
+    }
+  };
+
+  const ensureAutoScroll = () => {
+    if (scrollRafRef.current) return;
+    const tick = () => {
+      const d = dragRef.current;
+      const list = listRef.current;
+      if (!d || !list) {
+        scrollRafRef.current = 0;
+        return;
+      }
+      const r = list.getBoundingClientRect();
+      let delta = 0;
+      if (d.y < r.top + 36) delta = -Math.min(14, Math.max(3, (r.top + 36 - d.y) * 0.35));
+      else if (d.y > r.bottom - 36) delta = Math.min(14, Math.max(3, (d.y - (r.bottom - 36)) * 0.35));
+      if (delta !== 0 && list.scrollHeight > list.clientHeight + 1) {
+        const before = list.scrollTop;
+        list.scrollTop += delta;
+        if (list.scrollTop !== before) refreshDragTarget(d.x, d.y);
+      }
+      scrollRafRef.current = window.requestAnimationFrame(tick);
+    };
+    scrollRafRef.current = window.requestAnimationFrame(tick);
+  };
+
+  const startDrag = (sourceId: string, clientX: number, clientY: number, pointerId: number, pointerType: string) => {
+    cancelPendingHold();
+    const currentDoc = docRef.current;
+    const sourceLayer = currentDoc?.layers.find((l) => l.id === sourceId);
+    if (!currentDoc || !sourceLayer) return;
+    engine.setActiveLayer(sourceId);
+    const drop = computeLayerDrop(currentDoc.layers, listRef.current, sourceId, clientX, clientY);
+    const state: LayerDragState = {
+      sourceId,
+      sourceName: sourceLayer.name,
+      sourceFolder: sourceLayer.kind === 'folder',
+      pointerType,
+      targetId: drop.targetId,
+      position: drop.position,
+      valid: drop.valid,
+    };
+    dragRef.current = { state, pointerId, x: clientX, y: clientY };
+    // Clear any text selection and block the synthetic click that follows a drag.
+    suppressClickUntilRef.current = performance.now() + 450;
+    try {
+      window.getSelection()?.removeAllRanges();
+    } catch {
+      /* ignore */
+    }
+    setDrag(state);
+    try {
+      navigator.vibrate?.(12);
+    } catch {
+      /* ignore */
+    }
+    ensureAutoScroll();
+  };
+
+  const finishDrag = (commit: boolean, clientX?: number, clientY?: number) => {
+    const d = dragRef.current;
+    if (!d) return;
+    dragRef.current = null;
+    stopAutoScroll();
+    suppressClickUntilRef.current = performance.now() + 450;
+    setDrag(null);
+    if (!commit) return;
+    let state = d.state;
+    const currentDoc = docRef.current;
+    if (clientX != null && clientY != null && currentDoc) {
+      const drop = computeLayerDrop(currentDoc.layers, listRef.current, state.sourceId, clientX, clientY);
+      state = { ...state, ...drop };
+    }
+    if (state.valid && state.targetId && state.targetId !== state.sourceId) {
+      engine.moveLayerRelative(state.sourceId, state.targetId, state.position);
+    }
+  };
+
+  useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const p = pendingRef.current;
+      if (p && p.pointerId === e.pointerId && !dragRef.current) {
+        p.lastX = e.clientX;
+        p.lastY = e.clientY;
+        if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > 8) cancelPendingHold();
+        return;
+      }
+      const d = dragRef.current;
+      if (d && d.pointerId === e.pointerId) {
+        if (e.cancelable) e.preventDefault();
+        refreshDragTarget(e.clientX, e.clientY);
+      }
+    };
+    const onUp = (e: PointerEvent) => {
+      const p = pendingRef.current;
+      if (p && p.pointerId === e.pointerId) {
+        cancelPendingHold();
+        return;
+      }
+      const d = dragRef.current;
+      if (d && d.pointerId === e.pointerId) {
+        if (e.type === 'pointerup') finishDrag(true, e.clientX, e.clientY);
+        else finishDrag(false);
+      }
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (dragRef.current && e.cancelable) e.preventDefault();
+    };
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('touchmove', onTouchMove, { passive: false });
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('touchmove', onTouchMove);
+      cancelPendingHold();
+      stopAutoScroll();
+      dragRef.current = null;
+    };
+  }, []);
+
+  const onRowPointerDown = (e: ReactPointerEvent<HTMLDivElement>, layer: LayerInfo) => {
+    if (renamingId === layer.id || dragRef.current) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (target.closest('button, input, select, textarea, label')) return;
+    cancelPendingHold();
+    const holdMs = e.pointerType === 'touch' ? 380 : e.pointerType === 'pen' ? 300 : 280;
+    const pending: PendingLayerHold = {
+      timer: 0,
+      pointerId: e.pointerId,
+      sourceId: layer.id,
+      pointerType: e.pointerType || 'mouse',
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+    };
+    pending.timer = window.setTimeout(() => {
+      if (pendingRef.current !== pending) return;
+      pendingRef.current = null;
+      startDrag(pending.sourceId, pending.lastX, pending.lastY, pending.pointerId, pending.pointerType);
+    }, holdMs);
+    pendingRef.current = pending;
+  };
+
+  const onGripPointerDown = (e: ReactPointerEvent<HTMLButtonElement>, layer: LayerInfo) => {
+    if (renamingId === layer.id) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    startDrag(layer.id, e.clientX, e.clientY, e.pointerId, e.pointerType || 'mouse');
+  };
+
   if (!doc) return null;
   const layers = doc.layers;
   const bg = doc.background ?? { mode: 'white' as const, color: '#f7f3ea' };
   const active = layers.find((l) => l.id === doc.activeLayerId) ?? layers[0];
   const activeIndexTop = layers.findIndex((l) => l.id === active?.id);
-  const canMoveUp = activeIndexTop > 0;
-  const canMoveDown = activeIndexTop >= 0 && activeIndexTop < layers.length - 1;
-  const canMerge = activeIndexTop >= 0 && activeIndexTop < layers.length - 1;
+  const activeIsFolder = active?.kind === 'folder';
+  const inLayerTracks = doc.timelineStyle === 'layers' && doc.workspace === 'animate' && doc.layerTracks.length > 0;
+  const layerCount = layers.filter((l) => l.kind !== 'folder').length;
+  const folderCount = layers.length - layerCount;
+  // Move buttons are enabled when a sibling exists above/below in the same parent folder.
+  const canMoveUp = !!active && layers.some((l, idx) => idx < activeIndexTop && l.parentId === active.parentId);
+  const canMoveDown = !!active && layers.some((l, idx) => idx > activeIndexTop && l.parentId === active.parentId);
+  // Merge down is only valid for a raster layer whose direct sibling below is also a raster layer.
+  const nextRow = activeIndexTop >= 0 ? layers[activeIndexTop + 1] : undefined;
+  const canMerge = !!active && !activeIsFolder && !!nextRow && nextRow.kind !== 'folder' && nextRow.parentId === active.parentId;
+  const subtitle =
+    folderCount > 0
+      ? `${layerCount} ${layerCount === 1 ? 'layer' : 'layers'}, ${folderCount} ${folderCount === 1 ? 'folder' : 'folders'}`
+      : `${layers.length} ${layers.length === 1 ? 'layer' : 'layers'}`;
 
   const commitRename = () => {
     if (renamingId) engine.renameLayer(renamingId, renameValue);
@@ -913,15 +1212,27 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
 
   return (
     <>
-      <SheetHead title="Layer" onClose={onClose} sub={`${layers.length} ${layers.length === 1 ? 'layer' : 'layers'}`} />
+      <SheetHead title="Layer" onClose={onClose} sub={subtitle} />
       <div className="pst-layers-body">
         <aside className="pst-layer-preview">
-          <div className="pst-layer-preview-frame pst-paper-checker">
-            {active ? <img src={active.thumbnail} alt="Active layer preview" draggable={false} /> : null}
+          <div className={`pst-layer-preview-frame pst-paper-checker ${activeIsFolder ? 'is-folder' : ''}`}>
+            {active ? (
+              activeIsFolder ? (
+                <span className="pst-layer-preview-folder" aria-hidden="true">
+                  <FolderOpen size={34} />
+                </span>
+              ) : (
+                <img src={active.thumbnail} alt="Active layer preview" draggable={false} />
+              )
+            ) : null}
           </div>
           <strong>{active?.name ?? 'No layer'}</strong>
           <small>
-            {activeIndexTop >= 0 ? `Layer ${activeIndexTop + 1} from top` : ''}
+            {activeIsFolder
+              ? `Folder - ${active?.descendantCount ?? 0} ${(active?.descendantCount ?? 0) === 1 ? 'item' : 'items'}`
+              : activeIndexTop >= 0
+                ? `Layer ${activeIndexTop + 1} from top`
+                : ''}
           </small>
           <div className="pst-layer-preview-meta">
             <span>{active ? `${Math.round(active.opacity * 100)}%` : ''}</span>
@@ -929,22 +1240,44 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
           </div>
         </aside>
 
-        <div className="pst-layer-list" role="listbox" aria-label="Layers">
+        <div
+          className={`pst-layer-list ${drag ? 'is-reordering' : ''}`}
+          role="listbox"
+          aria-label="Layers"
+          ref={listRef}
+          onContextMenu={(e) => e.preventDefault()}
+        >
           {layers.map((layer, i) => {
             const isActive = layer.id === active?.id;
+            const isFolder = layer.kind === 'folder';
             const blendLabel = BLEND_MODES.find((b) => b.id === layer.blendMode)?.label ?? layer.blendMode;
+            const dropActive = !!drag && drag.valid && drag.targetId === layer.id && drag.sourceId !== layer.id;
+            const dropClass = dropActive ? `is-drop-${drag.position}` : '';
+            const dragClass = drag && drag.sourceId === layer.id ? 'is-dragging' : '';
             return (
               <div
                 key={layer.id}
                 role="option"
                 aria-selected={isActive}
-                className={`pst-layer-card ${isActive ? 'is-active' : ''} ${layer.visible ? '' : 'is-hidden'}`}
-                onClick={() => engine.setActiveLayer(layer.id)}
-                onDoubleClick={() => {
+                data-layer-id={layer.id}
+                data-folder={isFolder ? '1' : '0'}
+                style={{ '--layer-depth': Math.min(layer.depth, 6) } as CSSProperties}
+                className={`pst-layer-card ${isActive ? 'is-active' : ''} ${layer.visible ? '' : 'is-hidden'} ${isFolder ? 'is-folder' : ''} ${dragClass} ${dropClass}`}
+                onPointerDown={(e) => onRowPointerDown(e, layer)}
+                onClick={(e) => {
+                  if (performance.now() < suppressClickUntilRef.current) {
+                    e.stopPropagation();
+                    return;
+                  }
+                  engine.setActiveLayer(layer.id);
+                }}
+                onDoubleClick={(e) => {
+                  if (performance.now() < suppressClickUntilRef.current) return;
+                  if ((e.target as HTMLElement).closest('button, input')) return;
                   setRenamingId(layer.id);
                   setRenameValue(layer.name);
                 }}
-                title={`${layer.name} - double-click to rename`}
+                title={`${layer.name} - double-click to rename, press and hold to reorder`}
               >
                 <div className="pst-layer-card-top">
                   <button
@@ -966,7 +1299,7 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
                         <Layers size={11} />
                       </span>
                     )}
-                    {layer.alphaLock && <span title="Alpha locked">A</span>}
+                    {layer.alphaLock && !isFolder && <span title="Alpha locked">A</span>}
                     {layer.locked && (
                       <span title="Locked">
                         <Lock size={11} />
@@ -975,9 +1308,30 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
                   </span>
                 </div>
                 <div className="pst-layer-card-main">
-                  <div className="pst-layer-thumb pst-paper-checker">
-                    <img src={layer.thumbnail} alt="" draggable={false} />
-                  </div>
+                  {isFolder ? (
+                    <div className="pst-layer-folder-head">
+                      <button
+                        type="button"
+                        className="pst-layer-chevron"
+                        aria-label={layer.collapsed ? `Expand ${layer.name}` : `Collapse ${layer.name}`}
+                        aria-expanded={!layer.collapsed}
+                        title={layer.collapsed ? 'Expand folder' : 'Collapse folder'}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          engine.toggleFolderCollapsed(layer.id);
+                        }}
+                      >
+                        <ChevronRight size={14} className={layer.collapsed ? '' : 'is-open'} />
+                      </button>
+                      <span className="pst-layer-folder-icon" aria-hidden="true">
+                        {layer.collapsed ? <Folder size={21} /> : <FolderOpen size={21} />}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="pst-layer-thumb pst-paper-checker">
+                      <img src={layer.thumbnail} alt="" draggable={false} />
+                    </div>
+                  )}
                   <div className="pst-layer-card-info">
                     {renamingId === layer.id ? (
                       <input
@@ -998,8 +1352,22 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
                       <strong className="pst-layer-name">{layer.name}</strong>
                     )}
                     <span className="pst-layer-opacity-text">{Math.round(layer.opacity * 100)}%</span>
-                    <small>{blendLabel}</small>
+                    <small>
+                      {isFolder
+                        ? `${layer.descendantCount} ${layer.descendantCount === 1 ? 'item' : 'items'} - ${blendLabel}`
+                        : blendLabel}
+                    </small>
                   </div>
+                  <button
+                    type="button"
+                    className="pst-layer-grip"
+                    aria-label={`Reorder ${layer.name}`}
+                    title="Drag to reorder (or press and hold the layer)"
+                    onPointerDown={(e) => onGripPointerDown(e, layer)}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <GripVertical size={16} />
+                  </button>
                 </div>
               </div>
             );
@@ -1008,11 +1376,14 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
       </div>
 
       <div className="pst-layer-actions" role="toolbar" aria-label="Layer actions">
-        <LayerAction label="Filters and adjustments" onClick={() => onOpen('filters')}>
+        <LayerAction label="Filters and adjustments" onClick={() => onOpen('filters')} disabled={!active || activeIsFolder}>
           <Sparkles size={16} />
         </LayerAction>
         <LayerAction label="Add layer" onClick={() => engine.addLayer()}>
           <Plus size={17} />
+        </LayerAction>
+        <LayerAction label="Add folder" onClick={() => engine.addFolder()} disabled={inLayerTracks}>
+          <FolderPlus size={16} />
         </LayerAction>
         <LayerAction label="Duplicate layer" onClick={() => engine.duplicateLayer(active?.id)} disabled={!active}>
           <Copy size={16} />
@@ -1020,13 +1391,13 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
         <LayerAction label="Merge down" onClick={() => engine.mergeDown(active?.id)} disabled={!active || !canMerge}>
           <Merge size={16} />
         </LayerAction>
-        <LayerAction label="Move layer up" onClick={() => engine.moveLayer(active.id, 1)} disabled={!active || !canMoveUp}>
+        <LayerAction label="Move layer up" onClick={() => active && engine.moveLayer(active.id, 1)} disabled={!active || !canMoveUp}>
           <ChevronUp size={17} />
         </LayerAction>
-        <LayerAction label="Move layer down" onClick={() => engine.moveLayer(active.id, -1)} disabled={!active || !canMoveDown}>
+        <LayerAction label="Move layer down" onClick={() => active && engine.moveLayer(active.id, -1)} disabled={!active || !canMoveDown}>
           <ChevronDown size={17} />
         </LayerAction>
-        <LayerAction label="Delete layer" onClick={() => engine.deleteLayer(active?.id)} disabled={!active || layers.length <= 1}>
+        <LayerAction label="Delete layer" onClick={() => engine.deleteLayer(active?.id)} disabled={!active || (layers.length <= 1 && layerCount <= 1)}>
           <Trash2 size={16} />
         </LayerAction>
         <LayerAction
@@ -1039,8 +1410,8 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
         </LayerAction>
         <LayerAction
           label={active?.alphaLock ? 'Disable alpha lock' : 'Enable alpha lock'}
-          active={!!active?.alphaLock}
-          disabled={!active}
+          active={!activeIsFolder && !!active?.alphaLock}
+          disabled={!active || activeIsFolder}
           onClick={() => active && engine.applyLayerMeta(active.id, { alphaLock: !active.alphaLock }, active.alphaLock ? 'Disable alpha lock' : 'Enable alpha lock')}
         >
           <span className="pst-alpha-glyph">A</span>
@@ -1148,6 +1519,20 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
         </div>
         <p className="pst-bg-hint">The background sits behind every layer. It is not a layer, so erasing, hiding or deleting layers never removes it.</p>
       </section>
+
+      {drag &&
+        createPortal(
+          <div
+            ref={ghostRef}
+            className={`pst-layer-drag-ghost ${drag.sourceFolder ? 'is-folder' : ''} ${drag.valid ? '' : 'is-invalid'}`}
+            style={{ transform: `translate3d(${(dragRef.current?.x ?? 0) + 14}px, ${(dragRef.current?.y ?? 0) + 14}px, 0)` }}
+            aria-hidden="true"
+          >
+            {drag.sourceFolder ? <FolderOpen size={16} /> : <Layers size={15} />}
+            <span>{drag.sourceName}</span>
+          </div>,
+          document.body,
+        )}
     </>
   );
 }
@@ -1376,7 +1761,8 @@ function FilterSheet({ onClose }: { onClose: () => void }) {
   const def = FILTER_DEFS.find((d) => d.id === filter) ?? FILTER_DEFS[0];
   const current = values[filter];
   const active = doc?.layers.find((l) => l.id === doc.activeLayerId) ?? doc?.layers[0] ?? null;
-  const locked = !!active?.locked;
+  const folderActive = active?.kind === 'folder';
+  const locked = !!active?.locked || folderActive;
 
   // Live on-canvas preview of the current filter for the active layer.
   useEffect(() => {
@@ -1438,7 +1824,13 @@ function FilterSheet({ onClose }: { onClose: () => void }) {
       </div>
       <p className="pst-filter-hint">{def.hint}</p>
       <div className="pst-filter-controls">
-        {locked && <p className="pst-filter-lock">This layer is locked. Unlock it in the Layer sheet to preview and apply filters.</p>}
+        {locked && (
+          <p className="pst-filter-lock">
+            {folderActive
+              ? 'Folders cannot be filtered directly. Select a layer inside the folder to preview and apply filters.'
+              : 'This layer is locked. Unlock it in the Layer sheet to preview and apply filters.'}
+          </p>
+        )}
         {def.controls.map((c) => (
           <RangeField
             key={c.key}

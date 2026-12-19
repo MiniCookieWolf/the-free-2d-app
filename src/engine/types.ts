@@ -263,6 +263,8 @@ export interface ColorValue {
   a: number;
 }
 
+export type LayerKind = 'layer' | 'folder';
+
 export interface LayerInfo {
   id: string;
   name: string;
@@ -273,6 +275,18 @@ export interface LayerInfo {
   alphaLock: boolean;
   clipping: boolean;
   thumbnail: string;
+  /** Folders are organizational containers rendered as a group of their children. */
+  kind: LayerKind;
+  /** Immediate parent folder id (null for root-level layers/folders). */
+  parentId: string | null;
+  /** Visual indent level, 0 for root nodes (display order top -> bottom). */
+  depth: number;
+  /** Folder expanded state (always false for plain layers). */
+  collapsed: boolean;
+  /** Number of direct children (0 for plain layers). */
+  childCount: number;
+  /** Number of all descendants (0 for plain layers). */
+  descendantCount: number;
 }
 
 export interface FrameInfo {
@@ -447,6 +461,11 @@ export interface ProjectLayerData {
   alphaLock: boolean;
   clipping: boolean;
   png: string;
+  /** Folder metadata is only emitted when a frame contains at least one folder. */
+  id?: string;
+  kind?: LayerKind;
+  parentId?: string | null;
+  collapsed?: boolean;
 }
 
 export interface ProjectFrameData {

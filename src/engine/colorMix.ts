@@ -14,13 +14,33 @@ export function srgbToLinear(c: number): number {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
+/**
+ * sRGB transfer LUT for the hot per-pixel output path. Interpolating a
+ * 4096-entry table is far cheaper than three Math.pow calls per mixed pixel
+ * and matches the exact transfer curve to well below 8-bit precision.
+ */
+const SRGB_LUT_SIZE = 4096;
+const SRGB_LUT = new Float32Array(SRGB_LUT_SIZE + 2);
+(function buildSrgbLut() {
+  for (let i = 0; i <= SRGB_LUT_SIZE + 1; i++) {
+    const c = Math.min(1, i / SRGB_LUT_SIZE);
+    SRGB_LUT[i] = c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+  }
+})();
+
 export function linearToSrgb(c: number): number {
-  return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(Math.max(0, c), 1 / 2.4) - 0.055;
+  if (c <= 0) return 0;
+  if (c >= 1) return 1;
+  const x = c * SRGB_LUT_SIZE;
+  const i = x | 0;
+  return SRGB_LUT[i] + (SRGB_LUT[i + 1] - SRGB_LUT[i]) * (x - i);
 }
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
+
+type ColorTriple = [number, number, number] | number[] | Float64Array | Float32Array;
 
 interface Lab {
   L: number;
@@ -42,50 +62,57 @@ function linearToOklab(r: number, g: number, b: number): Lab {
   };
 }
 
-function oklabToLinear(L: number, a: number, b: number): [number, number, number] {
+/**
+ * Direct-mapped OKLab/OKLCh cache keyed by 8-bit RGB. Typed arrays avoid Map
+ * lookups and per-colour object allocations in the per-pixel mixing loops.
+ * Values are cached as L, a, b, chroma and hue so pigment mixing does not
+ * repeat cbrt/atan2/hypot work for colours already seen.
+ */
+const LAB_CACHE_SIZE = 32768;
+const LAB_CACHE_MASK = LAB_CACHE_SIZE - 1;
+const labKeys = new Int32Array(LAB_CACHE_SIZE).fill(-1);
+const labL = new Float64Array(LAB_CACHE_SIZE);
+const labA = new Float64Array(LAB_CACHE_SIZE);
+const labB = new Float64Array(LAB_CACHE_SIZE);
+const labC = new Float64Array(LAB_CACHE_SIZE);
+const labH = new Float64Array(LAB_CACHE_SIZE);
+const TWO_PI = Math.PI * 2;
+
+function labSlot(r: number, g: number, b: number): number {
+  const r8 = (clamp01(r) * 255 + 0.5) | 0;
+  const g8 = (clamp01(g) * 255 + 0.5) | 0;
+  const b8 = (clamp01(b) * 255 + 0.5) | 0;
+  const key = (r8 << 16) | (g8 << 8) | b8;
+  const idx = (Math.imul(key, 0x9e3779b1) >>> 17) & LAB_CACHE_MASK;
+  if (labKeys[idx] === key) return idx;
+  const lab = linearToOklab(srgbToLinear(r8 / 255), srgbToLinear(g8 / 255), srgbToLinear(b8 / 255));
+  const c = Math.hypot(lab.a, lab.b);
+  let h = Math.atan2(lab.b, lab.a);
+  if (h < 0) h += TWO_PI;
+  labKeys[idx] = key;
+  labL[idx] = lab.L;
+  labA[idx] = lab.a;
+  labB[idx] = lab.b;
+  labC[idx] = c;
+  labH[idx] = h;
+  return idx;
+}
+
+export function rgbToOklch(r: number, g: number, b: number): { l: number; c: number; h: number } {
+  const i = labSlot(r, g, b);
+  return { l: labL[i], c: labC[i], h: (labH[i] * 180) / Math.PI };
+}
+
+function oklabToSrgb(L: number, a: number, b: number, out: ColorTriple) {
   const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
   const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
   const s_ = L - 0.0894841775 * a - 1.291485548 * b;
   const l = l_ * l_ * l_;
   const m = m_ * m_ * m_;
   const s = s_ * s_ * s_;
-  return [
-    4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-    -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
-  ];
-}
-
-const labCache = new Map<number, Lab>();
-
-/** OKLab values for an sRGB colour, cached by its 8-bit representation. */
-function cachedLab(r: number, g: number, b: number): Lab {
-  const r8 = Math.round(clamp01(r) * 255);
-  const g8 = Math.round(clamp01(g) * 255);
-  const b8 = Math.round(clamp01(b) * 255);
-  const key = (r8 << 16) | (g8 << 8) | b8;
-  let hit = labCache.get(key);
-  if (!hit) {
-    hit = linearToOklab(srgbToLinear(r8 / 255), srgbToLinear(g8 / 255), srgbToLinear(b8 / 255));
-    if (labCache.size > 12288) labCache.clear();
-    labCache.set(key, hit);
-  }
-  return hit;
-}
-
-export function rgbToOklch(r: number, g: number, b: number): { l: number; c: number; h: number } {
-  const lab = cachedLab(clamp01(r), clamp01(g), clamp01(b));
-  const c = Math.hypot(lab.a, lab.b);
-  let h = (Math.atan2(lab.b, lab.a) * 180) / Math.PI;
-  if (h < 0) h += 360;
-  return { l: lab.L, c, h };
-}
-
-function oklabToSrgb(L: number, a: number, b: number, out: [number, number, number]) {
-  const lin = oklabToLinear(L, a, b);
-  out[0] = clamp01(linearToSrgb(clamp01(lin[0])));
-  out[1] = clamp01(linearToSrgb(clamp01(lin[1])));
-  out[2] = clamp01(linearToSrgb(clamp01(lin[2])));
+  out[0] = clamp01(linearToSrgb(clamp01(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s)));
+  out[1] = clamp01(linearToSrgb(clamp01(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s)));
+  out[2] = clamp01(linearToSrgb(clamp01(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s)));
 }
 
 /** Plain channel-wise interpolation in sRGB (the classic digital brush lerp). */
@@ -113,11 +140,16 @@ function mixPerceptualFull(
   bG: number,
   bB: number,
   t: number,
-  out: [number, number, number],
+  out: ColorTriple,
 ) {
-  const A = cachedLab(aR, aG, aB);
-  const B = cachedLab(bR, bG, bB);
-  oklabToSrgb(A.L + (B.L - A.L) * t, A.a + (B.a - A.a) * t, A.b + (B.b - A.b) * t, out);
+  const ai = labSlot(aR, aG, aB);
+  const bi = labSlot(bR, bG, bB);
+  oklabToSrgb(
+    labL[ai] + (labL[bi] - labL[ai]) * t,
+    labA[ai] + (labA[bi] - labA[ai]) * t,
+    labB[ai] + (labB[bi] - labB[ai]) * t,
+    out,
+  );
 }
 
 /**
@@ -127,7 +159,7 @@ function mixPerceptualFull(
  * more, so complementary paint mixes settle toward a deep chromatic neutral
  * instead of glowing like light.
  *
- * `hueBlend` (0–1) keeps the blend more chromatic and pushes hue transitions
+ * `hueBlend` (0-1) keeps the blend more chromatic and pushes hue transitions
  * through the green/teal side of the wheel for classic blue + yellow mixtures.
  */
 function mixPigmentFull(
@@ -139,24 +171,28 @@ function mixPigmentFull(
   bB: number,
   t: number,
   hueBlend: number,
-  out: [number, number, number],
+  out: ColorTriple,
 ) {
-  const A = cachedLab(aR, aG, aB);
-  const B = cachedLab(bR, bG, bB);
-  const cA = Math.hypot(A.a, A.b);
-  const cB = Math.hypot(B.a, B.b);
+  const ai = labSlot(aR, aG, aB);
+  const bi = labSlot(bR, bG, bB);
+  const cA = labC[ai];
+  const cB = labC[bi];
+  const LA = labL[ai];
+  const LB = labL[bi];
+  const aA = labA[ai];
+  const aB2 = labA[bi];
+  const bA = labB[ai];
+  const bB2 = labB[bi];
   const taper = 4 * t * (1 - t);
   const hb = clamp01(hueBlend);
 
   if (cA < 0.002 && cB < 0.002) {
-    oklabToSrgb(A.L + (B.L - A.L) * t, A.a + (B.a - A.a) * t, A.b + (B.b - A.b) * t, out);
+    oklabToSrgb(LA + (LB - LA) * t, aA + (aB2 - aA) * t, bA + (bB2 - bA) * t, out);
     return;
   }
 
-  const twoPi = Math.PI * 2;
-  const wrapHue = (h: number) => ((h % twoPi) + twoPi) % twoPi;
-  const hA = wrapHue(Math.atan2(A.b, A.a));
-  const hB = wrapHue(Math.atan2(B.b, B.a));
+  const hA = labH[ai];
+  const hB = labH[bi];
   let hC = hA;
   let arc = 0;
   let crossGreen = false;
@@ -166,8 +202,8 @@ function mixPigmentFull(
     hC = hA;
   } else {
     let delta = hB - hA;
-    while (delta > Math.PI) delta -= Math.PI * 2;
-    while (delta < -Math.PI) delta += Math.PI * 2;
+    if (delta > Math.PI) delta -= TWO_PI;
+    else if (delta < -Math.PI) delta += TWO_PI;
     arc = Math.abs(delta) / Math.PI;
     // When the shorter arc starts in the blue region and travels toward a
     // warm colour through green, bend the midpoint toward green. This gives
@@ -182,21 +218,21 @@ function mixPigmentFull(
   // complementary pigments: their mix collapses toward a deep muted neutral
   // instead of staying as vivid as a light-based blend.
   const mute = !crossGreen && arc > 0.86 ? clamp01((arc - 0.8) / 0.2) : 0;
-  const C = Math.max(0, (cA + (cB - cA) * t) * (1 - (0.03 + 0.3 * arc) * taper + 0.16 * hb * taper) * (1 - 0.9 * mute * taper));
-  const L = clamp(
-    A.L + (B.L - A.L) * t - (0.045 + 0.085 * arc) * taper * Math.min(Math.max(cA, cB), 0.22) * (1 - 0.2 * hb) - 0.12 * mute * taper * Math.min(Math.max(cA, cB), 0.22),
-    0.02,
-    0.99,
-  );
+  const cmax = cA > cB ? cA : cB;
+  const maxC = cmax < 0.22 ? cmax : 0.22;
   const chroma = cA + (cB - cA) * t;
+  const C = Math.max(0, chroma * (1 - (0.03 + 0.3 * arc) * taper + 0.16 * hb * taper) * (1 - 0.9 * mute * taper));
+  let L = LA + (LB - LA) * t - (0.045 + 0.085 * arc) * taper * maxC * (1 - 0.2 * hb) - 0.12 * mute * taper * maxC;
+  if (L < 0.02) L = 0.02;
+  else if (L > 0.99) L = 0.99;
   const useC = cA < 0.002 || cB < 0.002 ? chroma : C;
   oklabToSrgb(L, useC * Math.cos(hC), useC * Math.sin(hC), out);
 }
 
 export interface MixColorOptions {
-  /** Perceptual blend amount, 0–1 (only used by the perceptual mode). */
+  /** Perceptual blend amount, 0-1 (only used by the perceptual mode). */
   perceptualStrength?: number;
-  /** Hue-arc vividness, 0–1 (only used by the pigment mode). */
+  /** Hue-arc vividness, 0-1 (only used by the pigment mode). */
   hueBlend?: number;
 }
 
@@ -204,8 +240,71 @@ const scratch: [number, number, number] = [0, 0, 0];
 const scratchPlain: [number, number, number] = [0, 0, 0];
 
 /**
+ * Mix straight colours into an existing out triple without allocating an
+ * array. This is the hot path for opaque pixels in the wet-mixing brush.
+ */
+export function mixStraightInto(
+  aR: number,
+  aG: number,
+  aB: number,
+  bR: number,
+  bG: number,
+  bB: number,
+  t: number,
+  mode: ColorMixingMode,
+  config: MixColorOptions,
+  out: [number, number, number] | Float64Array | Float32Array | number[],
+): void {
+  const tt = t <= 0 ? 0 : t >= 1 ? 1 : t;
+  if (tt <= 0) {
+    out[0] = clamp01(aR);
+    out[1] = clamp01(aG);
+    out[2] = clamp01(aB);
+    return;
+  }
+  if (tt >= 1) {
+    out[0] = clamp01(bR);
+    out[1] = clamp01(bG);
+    out[2] = clamp01(bB);
+    return;
+  }
+  // Quantisation-tolerant equality: mixing a colour with a copy of itself must
+  // be an exact no-op so repeated wet passes never accumulate subtractive
+  // darkening from tiny floating-point differences.
+  if (Math.abs(aR - bR) + Math.abs(aG - bG) + Math.abs(aB - bB) < 1e-4) {
+    out[0] = clamp01(aR);
+    out[1] = clamp01(aG);
+    out[2] = clamp01(aB);
+    return;
+  }
+  if (mode === 'pigment') {
+    mixPigmentFull(aR, aG, aB, bR, bG, bB, tt, config.hueBlend ?? 0.25, scratch);
+    out[0] = scratch[0];
+    out[1] = scratch[1];
+    out[2] = scratch[2];
+    return;
+  }
+  if (mode === 'perceptual') {
+    const strength = clamp01(config.perceptualStrength ?? 0.7);
+    mixPerceptualFull(aR, aG, aB, bR, bG, bB, tt, out);
+    if (strength < 0.999) {
+      const r0 = aR + (bR - aR) * tt;
+      const g0 = aG + (bG - aG) * tt;
+      const b0 = aB + (bB - aB) * tt;
+      out[0] = r0 + (out[0] - r0) * strength;
+      out[1] = g0 + (out[1] - g0) * strength;
+      out[2] = b0 + (out[2] - b0) * strength;
+    }
+    return;
+  }
+  out[0] = clamp01(aR + (bR - aR) * tt);
+  out[1] = clamp01(aG + (bG - aG) * tt);
+  out[2] = clamp01(aB + (bB - aB) * tt);
+}
+
+/**
  * Mix two straight (non-premultiplied) colours in the chosen model.
- * Inputs and outputs are 0–1 sRGB channels.
+ * Inputs and outputs are 0-1 sRGB channels.
  */
 export function mixStraightRgb(
   aR: number,
@@ -218,33 +317,12 @@ export function mixStraightRgb(
   mode: ColorMixingMode,
   config: MixColorOptions = {},
 ): [number, number, number] {
-  const tt = clamp01(t);
-  if (tt <= 0) return [clamp01(aR), clamp01(aG), clamp01(aB)];
-  if (tt >= 1) return [clamp01(bR), clamp01(bG), clamp01(bB)];
-  // Quantisation-tolerant equality: mixing a colour with a copy of itself must
-  // be an exact no-op so repeated wet passes never accumulate subtractive
-  // darkening from tiny floating-point differences.
-  if (Math.abs(aR - bR) + Math.abs(aG - bG) + Math.abs(aB - bB) < 1e-4) return [clamp01(aR), clamp01(aG), clamp01(aB)];
-  if (mode === 'pigment') {
-    mixPigmentFull(aR, aG, aB, bR, bG, bB, tt, config.hueBlend ?? 0.25, scratch);
-    return [scratch[0], scratch[1], scratch[2]];
-  }
-  if (mode === 'perceptual') {
-    const strength = clamp01(config.perceptualStrength ?? 0.7);
-    mixPerceptualFull(aR, aG, aB, bR, bG, bB, tt, scratch);
-    if (strength < 0.999) {
-      mixRegular(aR, aG, aB, bR, bG, bB, tt, scratchPlain);
-      scratch[0] = scratchPlain[0] + (scratch[0] - scratchPlain[0]) * strength;
-      scratch[1] = scratchPlain[1] + (scratch[1] - scratchPlain[1]) * strength;
-      scratch[2] = scratchPlain[2] + (scratch[2] - scratchPlain[2]) * strength;
-    }
-    return [scratch[0], scratch[1], scratch[2]];
-  }
-  return [clamp01(aR + (bR - aR) * tt), clamp01(aG + (bG - aG) * tt), clamp01(aB + (bB - aB) * tt)];
+  mixStraightInto(aR, aG, aB, bR, bG, bB, t, mode, config, scratch);
+  return [scratch[0], scratch[1], scratch[2]];
 }
 
 /**
- * Mix two premultiplied RGBA pixels (all channels 0–1) with a model-aware
+ * Mix two premultiplied RGBA pixels (all channels 0-1) with a model-aware
  * colour blend. The alpha partition follows the same volume-preserving rule as
  * wet paint: each paint keeps its own alpha share and the chromatic blend is
  * weighted by those shares, so a thin glaze over opaque paint does not replace
@@ -266,7 +344,7 @@ export function mixPremultipliedPixel(
   config: MixColorOptions,
   out: Float64Array | Float32Array | number[],
 ) {
-  const tt = clamp01(t);
+  const tt = t <= 0 ? 0 : t >= 1 ? 1 : t;
   const plainR = aR + (bR - aR) * tt;
   const plainG = aG + (bG - aG) * tt;
   const plainB = aB + (bB - aB) * tt;
@@ -276,6 +354,38 @@ export function mixPremultipliedPixel(
     out[1] = plainG;
     out[2] = plainB;
     out[3] = plainA;
+    return;
+  }
+  // Fast path for two fully opaque pixels: alpha stays 1 and the chromatic
+  // share equals t, so this reduces to a straight colour blend.
+  if (aA >= 0.999999 && bA >= 0.999999) {
+    if (Math.abs(aR - bR) + Math.abs(aG - bG) + Math.abs(aB - bB) < 1e-4) {
+      out[0] = plainR;
+      out[1] = plainG;
+      out[2] = plainB;
+      out[3] = 1;
+      return;
+    }
+    if (mode === 'pigment') {
+      mixPigmentFull(aR, aG, aB, bR, bG, bB, tt, config.hueBlend ?? 0.25, scratch);
+      out[0] = scratch[0];
+      out[1] = scratch[1];
+      out[2] = scratch[2];
+      out[3] = 1;
+      return;
+    }
+    const strength = clamp01(config.perceptualStrength ?? 0.7);
+    mixPerceptualFull(aR, aG, aB, bR, bG, bB, tt, scratch);
+    if (strength < 0.999) {
+      out[0] = plainR + (scratch[0] - plainR) * strength;
+      out[1] = plainG + (scratch[1] - plainG) * strength;
+      out[2] = plainB + (scratch[2] - plainB) * strength;
+    } else {
+      out[0] = scratch[0];
+      out[1] = scratch[1];
+      out[2] = scratch[2];
+    }
+    out[3] = 1;
     return;
   }
   const sA = aA * (1 - tt);
@@ -288,12 +398,14 @@ export function mixPremultipliedPixel(
     out[3] = plainA;
     return;
   }
-  const aSR = aR / aA;
-  const aSG = aG / aA;
-  const aSB = aB / aA;
-  const bSR = bR / bA;
-  const bSG = bG / bA;
-  const bSB = bB / bA;
+  const invA = 1 / aA;
+  const invB = 1 / bA;
+  const aSR = aR * invA;
+  const aSG = aG * invA;
+  const aSB = aB * invA;
+  const bSR = bR * invB;
+  const bSG = bG * invB;
+  const bSB = bB * invB;
   if (Math.abs(aSR - bSR) + Math.abs(aSG - bSG) + Math.abs(aSB - bSB) < 1e-4) {
     out[0] = plainR;
     out[1] = plainG;
@@ -319,10 +431,11 @@ export function mixPremultipliedPixel(
     g = plainG + (scratch[1] * alpha - plainG) * strength;
     b = plainB + (scratch[2] * alpha - plainB) * strength;
   }
-  out[0] = clamp(r, 0, Math.max(alpha, 0));
-  out[1] = clamp(g, 0, Math.max(alpha, 0));
-  out[2] = clamp(b, 0, Math.max(alpha, 0));
-  out[3] = clamp(alpha, 0, 1);
+  const lim = alpha > 0 ? alpha : 0;
+  out[0] = r < 0 ? 0 : r > lim ? lim : r;
+  out[1] = g < 0 ? 0 : g > lim ? lim : g;
+  out[2] = b < 0 ? 0 : b > lim ? lim : b;
+  out[3] = alpha > 1 ? 1 : alpha;
 }
 
 /** Convenience wrapper for full colour values (0–255 sRGB, alpha ignored). */

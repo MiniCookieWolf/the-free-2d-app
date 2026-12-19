@@ -110,6 +110,12 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const typing = isTypingTarget(e.target);
       const state = useStudio.getState();
+      // Esc closes any open dialog first, even while a field inside it has focus.
+      if (e.key === 'Escape' && state.modal) {
+        e.preventDefault();
+        state.closeModal();
+        return;
+      }
       const inStudio = state.screen === 'studio' && !state.modal;
 
       if (e.code === 'Space' && !typing && inStudio) {
@@ -136,7 +142,8 @@ export default function App() {
             return;
           case 's':
             e.preventDefault();
-            void saveCurrentToGallery();
+            if (e.shiftKey) void engine.saveProjectAndDownload();
+            else void saveCurrentToGallery();
             return;
           case 'c':
             e.preventDefault();
@@ -160,11 +167,66 @@ export default function App() {
             e.preventDefault();
             engine.deselect();
             return;
+          case 'n':
+            e.preventDefault();
+            if (e.shiftKey) engine.addLayer();
+            else useStudio.setState({ modal: { type: 'new' } });
+            return;
+          case 'j':
+            e.preventDefault();
+            engine.duplicateLayer();
+            return;
+          case 'e':
+            e.preventDefault();
+            engine.mergeDown();
+            return;
+          case 'g':
+            e.preventDefault();
+            if (e.shiftKey) engine.ungroupFolder();
+            else engine.groupActiveInFolder();
+            return;
+          case ']':
+          case '[': {
+            e.preventDefault();
+            const activeId = state.doc?.activeLayerId;
+            if (!activeId) return;
+            const dir: 1 | -1 = lower === ']' ? 1 : -1;
+            if (e.shiftKey) engine.moveLayerRelative(activeId, null, dir > 0 ? 'top' : 'bottom');
+            else engine.moveLayer(activeId, dir);
+            return;
+          }
+          case '0':
+            e.preventDefault();
+            engine.fitView();
+            return;
+          case '1':
+            e.preventDefault();
+            engine.resetZoom();
+            return;
+          case '=':
+          case '+':
+            e.preventDefault();
+            engine.zoomBy(1.25);
+            return;
+          case '-':
+            e.preventDefault();
+            engine.zoomBy(0.8);
+            return;
           default:
             return;
         }
       }
-      if (e.altKey) return;
+      // Alt+] / Alt+[ (or PageUp / PageDown) select the layer above / below.
+      if (e.altKey) {
+        if (lower === ']' || e.key === 'PageUp') {
+          e.preventDefault();
+          engine.selectAdjacentLayer(-1);
+        } else if (lower === '[' || e.key === 'PageDown') {
+          e.preventDefault();
+          engine.selectAdjacentLayer(1);
+        }
+        return;
+      }
 
       // Layer-track timeline keys (Animate mode with the separated layer timeline)
       if (state.mode === 'animate' && state.doc?.timelineStyle === 'layers') {
@@ -219,9 +281,24 @@ export default function App() {
           e.preventDefault();
           state.swapColors();
           break;
+        case 'd':
+          e.preventDefault();
+          // Reset to a clean black primary / white secondary pair (D).
+          state.setPrimary({ r: 20, g: 24, b: 38, a: 1 });
+          state.setSecondary({ r: 255, g: 255, b: 255, a: 1 });
+          break;
         case '[':
         case ']':
           adjustBrushSize(lower === ']' ? 1 : -1);
+          break;
+        case '=':
+        case '+':
+          e.preventDefault();
+          engine.zoomBy(1.25);
+          break;
+        case '-':
+          e.preventDefault();
+          engine.zoomBy(0.8);
           break;
         case '0':
           e.preventDefault();
@@ -230,6 +307,14 @@ export default function App() {
         case '1':
           e.preventDefault();
           engine.resetZoom();
+          break;
+        case 'pageup':
+          e.preventDefault();
+          engine.selectAdjacentLayer(-1);
+          break;
+        case 'pagedown':
+          e.preventDefault();
+          engine.selectAdjacentLayer(1);
           break;
         case 'o':
           if (state.mode === 'animate' && state.doc) {
