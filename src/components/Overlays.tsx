@@ -17,7 +17,7 @@ const CANVAS_KEYS: ShortcutRow[] = [
   { keys: 'Two Fingers', label: 'Rotate canvas (touch circle)' },
   { keys: 'Two Fingers', label: 'Undo (touch tap)' },
   { keys: 'Three Fingers', label: 'Redo (touch tap)' },
-  { keys: 'Long Press', label: 'Quick Eyedropper (default 0.6 s): hold still with a painting tool (touch, pen or mouse)' },
+  { keys: 'Long Press', label: 'Quick Eyedropper (default 0.6 s): hold still; the Picked swatch appears once the time is reached' },
   { keys: 'Second Finger', label: 'Cancel the current drawing or lasso (touch)' },
   { keys: 'Space + Drag', label: 'Move canvas' },
   { keys: 'Alt + Space + Drag  or  Z + Drag', label: 'Zoom canvas (mouse: wheel)' },
@@ -39,7 +39,7 @@ const TOOL_KEYS: ShortcutRow[] = [
   { keys: 'G', label: 'Bucket fill' },
   { keys: 'F', label: 'Gradient' },
   { keys: 'U', label: 'Shapes' },
-  { keys: 'T', label: 'Text' },
+  { keys: 'T', label: 'Text / vector text pieces (drag handles, double-click to edit)' },
   { keys: 'I', label: 'Eyedropper' },
   { keys: 'M', label: 'Rectangular select' },
   { keys: 'L', label: 'Freehand lasso select' },
@@ -56,8 +56,11 @@ const EDIT_KEYS: ShortcutRow[] = [
   { keys: 'Ctrl + Shift + Z  or  Ctrl + Y', label: 'Redo' },
   { keys: 'Ctrl + A', label: 'Select all' },
   { keys: 'Ctrl + D', label: 'Deselect' },
+  { keys: 'Ctrl + I', label: 'Invert selection' },
+  { keys: 'Ctrl + T', label: 'Transform selection (move / scale / rotate / perspective)' },
+  { keys: 'Enter', label: 'Transform selection / Done transforming' },
   { keys: 'Delete / BackSpace', label: 'Clear selected pixels' },
-  { keys: 'Esc', label: 'Close / cancel / deselect' },
+  { keys: 'Esc', label: 'Cancel transform first, then deselect / close' },
   { keys: 'Ctrl + S', label: 'Save to My Gallery (on this device)' },
   { keys: 'Ctrl + Shift + S', label: 'Download a .f2d project file' },
   { keys: 'Ctrl + N', label: 'New artwork dialog' },
@@ -81,8 +84,8 @@ const STUDIO_KEYS: ShortcutRow[] = [
   { keys: 'O', label: 'Toggle onion skin (Animate)' },
   { keys: '←  /  →', label: 'Previous / next animation frame' },
   { keys: 'Tab  /  Shift + Tab', label: 'Move focus between controls' },
-  { keys: 'Enter', label: 'Confirm dialog / action' },
-  { keys: 'Esc', label: 'Close dialog / cancel / deselect' },
+  { keys: 'Enter', label: 'Confirm dialog / action / Done transform' },
+  { keys: 'Esc', label: 'Close dialog / cancel transform / deselect' },
 ];
 
 const LAYER_TIMELINE_KEYS: ShortcutRow[] = [
@@ -203,8 +206,9 @@ export function AboutModal() {
           </div>
         </div>
         <p>
-          A complete, local-first 2D studio: pressure-aware raster brushes, blend modes, clipping and alpha lock, selections, fills,
-          gradients, shapes and text; two animation timelines — a frame strip where every frame has its own layers, and a separated
+          A complete, local-first 2D studio: pressure-aware raster brushes, blend modes, clipping and alpha lock, selections with a
+          quick shortcut bar and transform sessions, fills, gradients with direction guides, shapes and editable vector text that stays
+          sharp until rasterized; two animation timelines — a frame strip where every frame has its own layers, and a separated
           layer-track timeline where each keyframe owns its own drawing; and a background timelapse journal you can replay, export or
           use to recover your artwork.
         </p>

@@ -39,35 +39,75 @@ export function TextModal() {
   const [bgMarginX, setBgMarginX] = useState(16);
   const [bgMarginY, setBgMarginY] = useState(12);
   const [fontMenuOpen, setFontMenuOpen] = useState(false);
+  const [editingPos, setEditingPos] = useState<{ x: number; y: number } | null>(null);
   const previewRef = useRef<HTMLCanvasElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fontSelectRef = useRef<HTMLDivElement>(null);
 
-  const hasAnchor = open && (modal.x !== 0 || modal.y !== 0);
+  const editLayerId = open && modal?.type === 'text' ? modal.editLayerId : undefined;
+  const editing = !!editLayerId;
+  const hasAnchor = open && !editing && (modal.x !== 0 || modal.y !== 0);
   const anchorX = open ? (hasAnchor ? modal.x : (doc?.width ?? 1280) / 2) : 0;
   const anchorY = open ? (hasAnchor ? modal.y : (doc?.height ?? 800) / 2) : 0;
 
   useEffect(() => {
     if (!open) return;
-    setAlign(hasAnchor ? 'left' : 'center');
-    setText('Your text here');
-    setFillColor(rgbToHex(primary.r, primary.g, primary.b));
-    setStrokeColor(rgbToHex(secondary.r, secondary.g, secondary.b));
-    setStrokeWidth(4);
-    setVertical(false);
-    setLetterSpacing(0);
-    setLineSpacing(100);
-    setBgOpacity(0);
-    setBgMarginX(16);
-    setBgMarginY(12);
     setFontMenuOpen(false);
+    if (editLayerId) {
+      // Edit mode: load the vector text source, preserving its position/rotation/scale.
+      const data = engine.getVectorText(editLayerId);
+      if (data) {
+        setText(data.text);
+        setFontFamily(data.fontFamily);
+        setFontSize(Math.max(12, Math.min(280, Math.round(data.fontSize))));
+        setBold(!!data.bold);
+        setItalic(!!data.italic);
+        setAlign(data.align === 'center' ? 'center' : data.align === 'right' || data.align === 'end' ? 'right' : 'left');
+        setVertical(!!data.vertical);
+        setOutline(!!data.outline);
+        setFillColor(rgbToHex(data.color.r, data.color.g, data.color.b));
+        const sc = data.strokeColor ?? { r: 0, g: 0, b: 0 };
+        setStrokeColor(rgbToHex(sc.r, sc.g, sc.b));
+        setStrokeWidth(data.strokeWidth ?? 4);
+        setLetterSpacing(data.letterSpacing ?? 0);
+        setLineSpacing(Math.max(60, Math.min(240, Math.round((data.lineSpacing ?? 1) * 100))));
+        const bg = data.background;
+        if (bg && bg.opacity > 0.001) {
+          setBgColor(rgbToHex(bg.color.r, bg.color.g, bg.color.b));
+          setBgOpacity(Math.round(bg.opacity * 100));
+          setBgMarginX(Math.round(bg.marginX));
+          setBgMarginY(Math.round(bg.marginY));
+        } else {
+          setBgColor('#ffffff');
+          setBgOpacity(0);
+          setBgMarginX(16);
+          setBgMarginY(12);
+        }
+        setEditingPos({ x: data.x, y: data.y });
+      } else {
+        setEditingPos(null);
+      }
+    } else {
+      setEditingPos(null);
+      setAlign(hasAnchor ? 'left' : 'center');
+      setText('Your text here');
+      setFillColor(rgbToHex(primary.r, primary.g, primary.b));
+      setStrokeColor(rgbToHex(secondary.r, secondary.g, secondary.b));
+      setStrokeWidth(4);
+      setVertical(false);
+      setLetterSpacing(0);
+      setLineSpacing(100);
+      setBgOpacity(0);
+      setBgMarginX(16);
+      setBgMarginY(12);
+    }
     const t = window.setTimeout(() => {
       textareaRef.current?.focus();
       textareaRef.current?.select();
     }, 40);
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, anchorX, anchorY]);
+  }, [open, anchorX, anchorY, editLayerId]);
 
   // Close the custom font dropdown on outside click or Escape.
   useEffect(() => {
@@ -163,29 +203,37 @@ export function TextModal() {
     const fill = hexToRgb(fillColor);
     const stroke = hexToRgb(strokeColor);
     const bg = hexToRgb(bgColor);
-    engine.commitText({
-      x: anchorX,
-      y: anchorY,
-      text,
-      fontFamily,
-      fontSize,
-      bold,
-      italic,
-      color: { ...fill, a: 1 },
-      align,
-      outline,
-      strokeColor: { ...stroke, a: 1 },
-      strokeWidth,
-      vertical,
-      letterSpacing,
-      lineSpacing: lineSpacing / 100,
-      background:
-        bgOpacity > 0
-          ? { color: { ...bg, a: 1 }, opacity: bgOpacity / 100, marginX: bgMarginX, marginY: bgMarginY }
-          : null,
-    });
+    engine.commitText(
+      {
+        x: anchorX,
+        y: anchorY,
+        text,
+        fontFamily,
+        fontSize,
+        bold,
+        italic,
+        color: { ...fill, a: 1 },
+        align,
+        outline,
+        strokeColor: { ...stroke, a: 1 },
+        strokeWidth,
+        vertical,
+        letterSpacing,
+        lineSpacing: lineSpacing / 100,
+        background:
+          bgOpacity > 0
+            ? { color: { ...bg, a: 1 }, opacity: bgOpacity / 100, marginX: bgMarginX, marginY: bgMarginY }
+            : null,
+      },
+      editLayerId,
+    );
     closeModal();
-    pushToast('Text added to the active layer.', 'success');
+    pushToast(
+      editLayerId
+        ? 'Vector text updated — still editable until rasterized.'
+        : 'Vector text added. Drag its handles to move, scale or rotate; Rasterize in the Layer panel to paint on it.',
+      'success',
+    );
   };
 
   const activeFont = FONTS.find((f) => f.id === fontFamily) ?? FONTS[0];
@@ -193,12 +241,14 @@ export function TextModal() {
 
   return (
     <Modal
-      title="Add text"
-      eyebrow="Type tool"
+      title={editing ? 'Edit text' : 'Add text'}
+      eyebrow="Vector text"
       subtitle={
-        hasAnchor
-          ? `Anchor at ${Math.round(anchorX)}, ${Math.round(anchorY)} px on the canvas`
-          : 'No click point yet — text will be centred on the canvas'
+        editing
+          ? `Editable vector text piece${editingPos ? ` at ${Math.round(editingPos.x)}, ${Math.round(editingPos.y)} px` : ''} — stays sharp until Rasterize`
+          : hasAnchor
+            ? `Anchor at ${Math.round(anchorX)}, ${Math.round(anchorY)} px on the canvas — placed as a vector text layer`
+            : 'No click point yet — text will be centred on the canvas as a vector text layer'
       }
       onClose={closeModal}
       size="md"
@@ -211,14 +261,27 @@ export function TextModal() {
               {outline ? ` · outline ${strokeColor}` : ''}
               {vertical ? ' · vertical writing' : ''}
               {bgOpacity > 0 ? ` · background ${bgOpacity}%` : ''}
+              {' · vector'}
             </span>
           </div>
           <div className="foot-actions">
+            {editing && editLayerId && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                title="Convert this text piece to pixels; it can then be painted and perspective-transformed"
+                onClick={() => {
+                  if (engine.rasterizeTextLayer(editLayerId)) closeModal();
+                }}
+              >
+                Rasterize
+              </button>
+            )}
             <button type="button" className="btn btn-ghost" onClick={closeModal}>
               Cancel
             </button>
             <button type="button" className="btn btn-primary" onClick={submit} disabled={!text.trim()}>
-              Place text
+              {editing ? 'Update text' : 'Place text'}
             </button>
           </div>
         </>

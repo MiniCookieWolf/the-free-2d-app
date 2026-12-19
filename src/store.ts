@@ -30,7 +30,7 @@ export type ModalState =
   | null
   | { type: 'new' }
   | { type: 'timelapse' }
-  | { type: 'text'; x: number; y: number }
+  | { type: 'text'; x: number; y: number; editLayerId?: string }
   | { type: 'shortcuts' }
   | { type: 'about' }
   | { type: 'updates' }

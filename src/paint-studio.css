@@ -4444,3 +4444,151 @@ button.pst-switch-row:hover:not(:disabled) {
     width: 100%;
   }
 }
+
+/* ==========================================================================
+   v2.8 additions
+   Floating selection shortcut strip, transform session bar, vector text
+   layer badges/actions and the picked-only Quick Eyedropper indicator.
+   ========================================================================== */
+
+.pst-select-bar {
+  position: absolute;
+  right: 12px;
+  bottom: calc(var(--pst-bottom-overlay-h, 0px) + 10px);
+  z-index: 32;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(34, 34, 38, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  pointer-events: auto;
+  max-width: calc(100% - 20px);
+}
+.pst-select-bar button {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #f4f4f6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+.pst-select-bar button:hover {
+  background: rgba(255, 255, 255, 0.15);
+}
+.pst-select-bar button:active {
+  transform: scale(0.94);
+}
+.pst-select-bar button:focus-visible {
+  outline: 2px solid #8dc0ff;
+  outline-offset: 1px;
+}
+.pst-select-bar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.13);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+}
+.pst-select-bar-group button {
+  width: 29px;
+  height: 28px;
+}
+.pst-select-bar-group button.is-active {
+  background: #ffffff;
+  color: #16161a;
+}
+.pst-select-bar-group button.is-active:hover {
+  background: #ffffff;
+  color: #16161a;
+}
+.pst-select-bar-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 18px;
+  margin: 0 3px;
+  background: rgba(255, 255, 255, 0.2);
+}
+.pst-select-deselect-glyph {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.pst-select-deselect-x {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  padding: 1px;
+  border-radius: 50%;
+  background: #222226;
+  box-sizing: content-box;
+}
+.pst-select-bar .pst-transform-done {
+  background: #2f80ed;
+  color: #ffffff;
+}
+.pst-select-bar .pst-transform-done:hover {
+  background: #3d8ef5;
+}
+.pst-select-bar .pst-transform-cancel {
+  color: #ffd6d6;
+}
+.pst-select-bar .pst-transform-cancel:hover {
+  background: rgba(255, 92, 92, 0.25);
+}
+
+/* Vector text layer styling inside the Layer sheet */
+.pst-layer-card.is-text {
+  background: #e7eefb;
+}
+.pst-layer-card.is-text:hover {
+  background: #eef3fd;
+}
+.pst-layer-card.is-text.is-active {
+  background: #f4f8ff;
+  border-color: #4d8df0;
+}
+.pst-layer-text-badge {
+  background: #2f80ed !important;
+  color: #ffffff !important;
+  font-weight: 800;
+  letter-spacing: 0;
+}
+.pst-layer-preview-frame.is-text {
+  box-shadow: inset 0 0 0 2px rgba(47, 128, 237, 0.45);
+}
+
+/* Mobile / small-stage spacing for the selection bar */
+@media (max-width: 560px) {
+  .pst-select-bar {
+    right: 8px;
+    bottom: calc(var(--pst-bottom-overlay-h, 0px) + 8px);
+    gap: 1px;
+    padding: 3px;
+  }
+  .pst-select-bar button {
+    width: 30px;
+    height: 30px;
+  }
+  .pst-select-bar-group button {
+    width: 27px;
+    height: 26px;
+  }
+  .pst-select-bar-sep {
+    margin: 0 1px;
+  }
+}
+

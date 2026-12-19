@@ -1,5 +1,5 @@
 import { fontStackFor } from '../fonts';
-import { clamp, colorToCss, type TextOptions } from './types';
+import { clamp, colorToCss, type TextOptions, type VectorTextData } from './types';
 
 export interface TextBlockBounds {
   /** Bounding box of the lettering itself (without background margins). */
@@ -9,23 +9,46 @@ export interface TextBlockBounds {
   h: number;
 }
 
-/**
- * Shared text renderer used by the canvas engine and by the live preview in
- * the text editor. Supports horizontal and vertical writing, letter/row
- * spacing, outline thickness and colour, and an optional background plate
- * with adjustable opacity and padding.
- */
-export function renderTextBlock(ctx: CanvasRenderingContext2D, opts: TextOptions): TextBlockBounds {
+interface TextLayout {
+  lines: string[];
+  charLists: string[][];
+  charWidths: number[][];
+  lineWidths: number[];
+  maxW: number;
+  lineHeight: number;
+  vAdvance: number;
+  colPitch: number;
+  n: number;
+  fontSize: number;
+  family: string;
+  vertical: boolean;
+  align: 'left' | 'center' | 'right';
+  letterSpacing: number;
+  outerStroke: number;
+  strokeColor: { r: number; g: number; b: number; a: number };
+  horizontalFirstY: number;
+  verticalTop: number;
+  colRight: number;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+function layoutTextBlock(ctx: CanvasRenderingContext2D, opts: TextOptions): TextLayout {
   const lines = (opts.text ?? '').split('\n');
   const fontSize = Math.max(1, opts.fontSize);
   const family = fontStackFor(opts.fontFamily);
   const vertical = !!opts.vertical;
-  const letterSpacing = clamp(Number.isFinite(opts.letterSpacing) ? Number(opts.letterSpacing) : 0, -fontSize * 0.5, fontSize * 2);
-  const lineSpacing = clamp(Number.isFinite(opts.lineSpacing) ? Number(opts.lineSpacing) : 1, 0.4, 3);
-  const align: 'left' | 'center' | 'right' = opts.align === 'center' ? 'center' : opts.align === 'right' || opts.align === 'end' ? 'right' : 'left';
+  const letterSpacing = clamp(Number.isFinite(Number(opts.letterSpacing)) ? Number(opts.letterSpacing) : 0, -fontSize * 0.5, fontSize * 2);
+  const lineSpacing = clamp(Number.isFinite(Number(opts.lineSpacing)) ? Number(opts.lineSpacing) : 1, 0.4, 3);
+  const align: 'left' | 'center' | 'right' =
+    opts.align === 'center' ? 'center' : opts.align === 'right' || opts.align === 'end' ? 'right' : 'left';
   const strokeColor = opts.strokeColor ?? { r: 0, g: 0, b: 0, a: 1 };
   const autoStroke = Math.max(1.5, fontSize * 0.06);
-  const outerStroke = opts.outline ? clamp(Number.isFinite(opts.strokeWidth) ? Number(opts.strokeWidth) : autoStroke, 0, fontSize * 0.6) : 0;
+  const outerStroke = opts.outline
+    ? clamp(Number.isFinite(Number(opts.strokeWidth)) ? Number(opts.strokeWidth) : autoStroke, 0, fontSize * 0.6)
+    : 0;
 
   ctx.save();
   ctx.font = `${opts.italic ? 'italic ' : ''}${opts.bold ? '700' : '500'} ${fontSize}px ${family}`;
@@ -42,6 +65,8 @@ export function renderTextBlock(ctx: CanvasRenderingContext2D, opts: TextOptions
     }
     return ctx.measureText(line).width;
   });
+  ctx.restore();
+
   const maxW = Math.max(0, ...lineWidths);
   const lineHeight = fontSize * 1.22 * lineSpacing;
   const vAdvance = fontSize * 1.06 + letterSpacing;
@@ -74,6 +99,82 @@ export function renderTextBlock(ctx: CanvasRenderingContext2D, opts: TextOptions
     y0 = verticalTop;
     y1 = verticalTop + maxColH;
   }
+
+  return {
+    lines,
+    charLists,
+    charWidths,
+    lineWidths,
+    maxW,
+    lineHeight,
+    vAdvance,
+    colPitch,
+    n,
+    fontSize,
+    family,
+    vertical,
+    align,
+    letterSpacing,
+    outerStroke,
+    strokeColor,
+    horizontalFirstY,
+    verticalTop,
+    colRight,
+    x0,
+    y0,
+    x1,
+    y1,
+  };
+}
+
+/**
+ * Measure the bounding box the shared text renderer would draw for `opts`,
+ * without rasterising anything. Used by the vector text engine for hit
+ * testing, selection handles and transforms.
+ */
+export function measureTextBlock(ctx: CanvasRenderingContext2D, opts: TextOptions): TextBlockBounds {
+  const L = layoutTextBlock(ctx, opts);
+  return { x: L.x0, y: L.y0, w: L.x1 - L.x0, h: L.y1 - L.y0 };
+}
+
+/**
+ * Shared text renderer used by the canvas engine, vector text pieces and the
+ * live preview in the text editor. Supports horizontal and vertical writing,
+ * letter/row spacing, outline thickness and colour, and an optional background
+ * plate with adjustable opacity and padding.
+ */
+export function renderTextBlock(ctx: CanvasRenderingContext2D, opts: TextOptions): TextBlockBounds {
+  const L = layoutTextBlock(ctx, opts);
+  const {
+    lines,
+    charLists,
+    charWidths,
+    lineWidths,
+    lineHeight,
+    vAdvance,
+    colPitch,
+    n,
+    fontSize,
+    family,
+    vertical,
+    align,
+    letterSpacing,
+    outerStroke,
+    strokeColor,
+    horizontalFirstY,
+    verticalTop,
+    colRight,
+    x0,
+    y0,
+    x1,
+    y1,
+  } = L;
+
+  ctx.save();
+  ctx.font = `${opts.italic ? 'italic ' : ''}${opts.bold ? '700' : '500'} ${fontSize}px ${family}`;
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+  ctx.miterLimit = 2;
 
   // Optional background plate.
   const bg = opts.background;
@@ -144,4 +245,20 @@ export function renderTextBlock(ctx: CanvasRenderingContext2D, opts: TextOptions
 
   ctx.restore();
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/**
+ * Draw a persistent vector text piece: the text is laid out locally (anchor at
+ * 0,0) and then transformed by its translation, rotation and scale. Because
+ * the source stays as text + transform, every edit re-renders crisp glyphs
+ * until the layer is explicitly rasterized.
+ */
+export function renderVectorText(ctx: CanvasRenderingContext2D, data: VectorTextData): TextBlockBounds {
+  ctx.save();
+  ctx.translate(data.x, data.y);
+  ctx.rotate(data.rotation || 0);
+  ctx.scale(data.scaleX || 1, data.scaleY || 1);
+  const bounds = renderTextBlock(ctx, { ...data, x: 0, y: 0 });
+  ctx.restore();
+  return bounds;
 }

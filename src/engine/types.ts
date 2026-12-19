@@ -294,7 +294,7 @@ export interface ColorValue {
   a: number;
 }
 
-export type LayerKind = 'layer' | 'folder';
+export type LayerKind = 'layer' | 'folder' | 'text';
 
 export interface LayerInfo {
   id: string;
@@ -306,7 +306,7 @@ export interface LayerInfo {
   alphaLock: boolean;
   clipping: boolean;
   thumbnail: string;
-  /** Folders are organizational containers rendered as a group of their children. */
+  /** Folders group children; text layers hold editable vector text until rasterized. */
   kind: LayerKind;
   /** Immediate parent folder id (null for root-level layers/folders). */
   parentId: string | null;
@@ -318,6 +318,8 @@ export interface LayerInfo {
   childCount: number;
   /** Number of all descendants (0 for plain layers). */
   descendantCount: number;
+  /** Editable vector text source (only present while kind === 'text'). */
+  text?: VectorTextData;
 }
 
 export interface FrameInfo {
@@ -441,6 +443,8 @@ export interface DocInfo {
   undoLabel: string | null;
   redoLabel: string | null;
   selectionActive: boolean;
+  /** True while a pending selection/layer transform session is open (Done/Cancel bar). */
+  transformActive: boolean;
   symmetry: boolean;
   symmetryMode: SymmetryMode;
   symmetryCount: number;
@@ -494,11 +498,13 @@ export interface ProjectLayerData {
   alphaLock: boolean;
   clipping: boolean;
   png: string;
-  /** Folder metadata is only emitted when a frame contains at least one folder. */
+  /** Layer metadata is emitted when a frame has folders or vector text layers. */
   id?: string;
   kind?: LayerKind;
   parentId?: string | null;
   collapsed?: boolean;
+  /** Vector text source, present while kind === 'text'. */
+  text?: VectorTextData;
 }
 
 export interface ProjectFrameData {
@@ -518,6 +524,9 @@ export interface ProjectTrackKeyframeData {
   /** Zero-based frame column. */
   frame: number;
   png: string;
+  /** Present when this keyframe is an editable vector text piece. */
+  kind?: 'layer' | 'text';
+  text?: VectorTextData;
 }
 
 /** One layer row of the layer-keyframe timeline (Flash-style). */
@@ -612,6 +621,21 @@ export interface TextOptions {
   lineSpacing?: number;
   /** Optional rectangular plate drawn behind the text. */
   background?: TextBackgroundOptions | null;
+}
+
+/**
+ * Persistent vector text source owned by a text layer. The text is always laid
+ * out locally with the anchor at (0, 0) and then placed with `x`, `y`,
+ * `rotation` and `scaleX/scaleY`, so moving, rotating, scaling, restyling or
+ * changing the string keeps the glyphs sharp until Rasterize is used.
+ */
+export interface VectorTextData extends TextOptions {
+  /** Counter-clockwise rotation in radians. */
+  rotation: number;
+  /** Horizontal scale factor (0.05 – 50). */
+  scaleX: number;
+  /** Vertical scale factor (0.05 – 50). */
+  scaleY: number;
 }
 
 export interface Point {

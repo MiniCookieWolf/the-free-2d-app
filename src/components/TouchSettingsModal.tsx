@@ -126,7 +126,7 @@ export function TouchSettingsModal() {
                 checked={settings.quickEyedropper}
                 onChange={(v) => setTouchSettings({ quickEyedropper: v })}
                 label="Quick Eyedropper by long press"
-                hint="Hold still on the canvas with a painting tool (touch, pen or mouse) to pick up a color without switching tools. A ring fills around the cursor while charging."
+                hint="Hold still on the canvas with a painting tool (touch, pen or mouse) to pick up a color without switching tools. The picked indicator appears once the hold time is reached."
               />
             </div>
             <div className={`touch-delay-row ${settings.quickEyedropper ? '' : 'is-disabled'}`}>
@@ -143,7 +143,7 @@ export function TouchSettingsModal() {
             </div>
             <div className="touch-tip-line">
               <Pipette size={15} />
-              <span>Hold still for the activation time (default 0.60 s). A progress ring shows on the cursor while charging; moving cancels the hold, and with touch a second finger cancels it. The temporary paint mark is discarded.</span>
+              <span>Hold still for the activation time (default 0.60 s). Nothing pops up before then; when the hold time is reached a Picked swatch flashes on the cursor. Moving cancels the hold, and with touch a second finger cancels it. The temporary paint mark is discarded.</span>
             </div>
           </section>
         </div>

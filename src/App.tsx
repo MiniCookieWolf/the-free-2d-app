@@ -155,6 +155,14 @@ export default function App() {
             e.preventDefault();
             engine.copySelection();
             return;
+          case 't':
+            e.preventDefault();
+            if (state.doc?.selectionActive) engine.beginTransformSession();
+            return;
+          case 'i':
+            e.preventDefault();
+            if (state.doc?.selectionActive) engine.invertSelection();
+            return;
           case 'x':
             e.preventDefault();
             engine.cutSelection();
@@ -345,15 +353,25 @@ export default function App() {
           e.preventDefault();
           useStudio.setState({ modal: { type: 'shortcuts' } });
           break;
+        case 'enter':
+          if (state.doc?.transformActive) {
+            e.preventDefault();
+            engine.finishTransformSession(true);
+          } else if (state.doc?.selectionActive) {
+            e.preventDefault();
+            engine.beginTransformSession();
+          }
+          break;
         case 'delete':
         case 'backspace':
-          if (state.doc?.selectionActive) {
+          if (state.doc?.selectionActive && !state.doc.transformActive) {
             e.preventDefault();
             engine.clearSelectionPixels('Clear selection');
           }
           break;
         case 'escape':
           if (state.playback.playing) engine.pausePlayback();
+          else if (state.doc?.transformActive) engine.cancelTransformSession();
           else if (state.doc?.selectionActive) engine.deselect();
           break;
         case 'arrowleft':

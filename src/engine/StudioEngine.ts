@@ -1,4 +1,4 @@
-import {
+﻿import {
   BLEND_MODES,
   DEFAULT_BACKGROUND,
   DEFAULT_LIQUIFY_SETTINGS,
@@ -53,6 +53,7 @@ import type {
   SymmetryMode,
   TextOptions,
   TimelapseStats,
+  VectorTextData,
   ViewInfo,
   WorkspaceMode,
 } from './types';
@@ -93,7 +94,17 @@ import {
   safeFilename,
 } from './exporters';
 import { buildDemoArtwork } from './demo';
-import { renderTextBlock } from './textRender';
+import { renderVectorText } from './textRender';
+import {
+  applyVectorTextDrag,
+  cloneVectorText,
+  hitTestVectorTextHandle,
+  pointInVectorText,
+  sanitizeVectorText,
+  textLayerName,
+  vectorTextHandleGeometry,
+  vectorTextQuad,
+} from './vectorText';
 import {
   mixPremultipliedPixel,
   mixStraightInto,
@@ -173,6 +184,10 @@ export interface EngineCallbacks {
   /** Cursor indicator for Quick Eyedropper (charging progress while holding, then picked flash). */
   onHoldPick?: (state: HoldPickIndicator | null) => void;
   onRequestText?: (pos: Point) => void;
+  /** Open the text editor for an existing vector text layer (double-click / Edit text). */
+  onEditText?: (layerId: string) => void;
+  /** Ask the host UI to switch tools (for example after placing vector text). */
+  onToolChange?: (tool: ToolId) => void;
   onToast?: (message: string, tone?: ToastTone) => void;
   onBusy?: (busy: BusyState | null) => void;
   /** Fired after timelapse changes (capture, undo, redo) so a journal can be persisted. */
@@ -197,6 +212,8 @@ interface InternalLayer {
   parentId?: string | null;
   /** Folder expanded state in the layer list. */
   collapsed?: boolean;
+  /** Editable vector text source; present while kind === 'text'. */
+  vectorText?: VectorTextData;
 }
 
 interface LayerTreeNode {
@@ -316,6 +333,8 @@ interface StrokeGesture extends GestureBase {
   stampIndex: number;
   changed: boolean;
   dirty: boolean;
+  /** Pen strokes whose pointerdown had no pressure yet defer the first dab until real pressure arrives. */
+  pendingStart?: boolean;
   /** Present when this brush uses the wet paint-mixing reservoir. */
   mixer?: MixerStrokeState;
 }
@@ -329,7 +348,7 @@ interface ReservoirPaint {
 
 interface MixerStrokeState {
   settings: MixerSettings;
-  /** Carried paint: straight sRGB colour (0–1) and amount (0–1). */
+  /** Carried paint: straight sRGB colour (0â€“1) and amount (0â€“1). */
   carriedR: number;
   carriedG: number;
   carriedB: number;
@@ -364,6 +383,11 @@ interface LiquifyGesture extends GestureBase {
   layer: InternalLayer;
   original: HTMLCanvasElement;
   working: HTMLCanvasElement;
+  /** Pixels of the untouched original drawing; every dab resamples this once, avoiding cumulative blur. */
+  origData: ImageData;
+  /** Per-output-pixel sample coordinate into the original image (accumulated warp field). */
+  mapX: Float32Array;
+  mapY: Float32Array;
   last: Point;
   carry: number;
   size: number;
@@ -451,6 +475,21 @@ interface SelectionTransformBase {
   plainRect: boolean;
 }
 
+interface TextTransformGesture extends GestureBase {
+  kind: 'text-transform';
+  prev: DocSnapshot;
+  frame: InternalFrame;
+  layer: InternalLayer;
+  original: VectorTextData;
+  originalCanvas: HTMLCanvasElement;
+  working: HTMLCanvasElement;
+  startData: VectorTextData;
+  mode: 'move' | 'scale' | 'rotate';
+  handle: number;
+  start: Point;
+  moved: boolean;
+}
+
 interface SelectTransformGesture extends GestureBase, SelectionTransformBase {
   kind: 'select-transform';
   mode: 'move' | 'scale' | 'rotate' | 'perspective';
@@ -476,6 +515,7 @@ interface SelectionSnapshot {
   path: Path2D | null;
   mask: Uint8Array | null;
   maskCanvas: HTMLCanvasElement | null;
+  inverted: boolean;
 }
 
 interface PanGesture extends GestureBase {
@@ -512,6 +552,7 @@ type Gesture =
   | BlurGesture
   | ShapeGesture
   | GradientGesture
+  | TextTransformGesture
   | SelectNewGesture
   | SelectTransformGesture
   | PanGesture
@@ -821,6 +862,18 @@ export class StudioEngine {
   private selectionMask: Uint8Array | null = null;
   /** Alpha mask cropped to the selection bounding box, used for floating moves. */
   private selectionMaskCanvas: HTMLCanvasElement | null = null;
+  /** True when the active selection was produced by Invert Selection (even-odd outline). */
+  private selectionInverted = false;
+  /** Pending transform session: drags preview freely until Done commits one undo step, Cancel restores. */
+  private transformSession: {
+    baseline: DocSnapshot;
+    layer: InternalLayer;
+    originalCanvas: HTMLCanvasElement;
+    previousSel: SelectionSnapshot;
+    dirty: boolean;
+  } | null = null;
+  /** Last text-piece press, used to detect double-click / double-tap edits. */
+  private lastTextTap: { time: number; layerId: string; x: number; y: number } | null = null;
   clipboard: { canvas: HTMLCanvasElement } | null = null;
   /** Boolean "any symmetry enabled" flag kept in sync with the mode for existing callers. */
   symmetry = false;
@@ -937,7 +990,7 @@ export class StudioEngine {
   private bootstrapped = false;
   private busyCancelFlag = false;
   private busyDepth = 0;
-  private busyLabel = 'Workingâ€¦';
+  private busyLabel = 'WorkingÃ¢â‚¬Â¦';
 
   private playback = {
     playing: false,
@@ -1097,6 +1150,8 @@ export class StudioEngine {
     this.onion = { ...DEFAULT_ONION };
     this.background = this.backgroundFromNewProject(background, customColor);
     this.clearSelectionState();
+    this.transformSession = null;
+    this.lastTextTap = null;
     this.clipboard = null;
     this.resetSymmetryState();
     this.filterPreview = null;
@@ -1149,6 +1204,7 @@ export class StudioEngine {
         id: nid,
         locked: false,
         canvas: this.isFolder(l) ? makeCanvas(1, 1) : shareCanvases ? l.canvas : cloneCanvas(l.canvas),
+        ...(l.vectorText ? { vectorText: cloneVectorText(l.vectorText) } : {}),
       };
     });
     frame.layers.forEach((l, i) => {
@@ -1375,7 +1431,12 @@ export class StudioEngine {
         const kf: TrackKeyframe = {
           id: uid('kf'),
           frame: c,
-          layer: { ...layer, id: track.id, name: track.name },
+          layer: {
+            ...layer,
+            id: track.id,
+            name: track.name,
+            ...(layer.vectorText ? { vectorText: cloneVectorText(layer.vectorText) } : {}),
+          },
         };
         entry.present.set(c, kf);
         origin.set(`${c}:${layer.id}`, track.id);
@@ -1422,6 +1483,7 @@ export class StudioEngine {
     for (let c = 0; c < n; c++) {
       const layers: InternalLayer[] = this.layerTracks.map((track) => {
         const kf = this.resolveTrackKeyframe(track, c);
+        const text = kf && this.isTextLayer(kf.layer) ? cloneVectorText(kf.layer.vectorText) : undefined;
         return {
           id: uid('ly'),
           name: track.name,
@@ -1432,6 +1494,10 @@ export class StudioEngine {
           alphaLock: track.alphaLock,
           clipping: track.clipping,
           canvas: kf ? kf.layer.canvas : makeCanvas(this.width, this.height),
+          kind: (text ? 'text' : 'layer') as LayerKind,
+          parentId: null,
+          collapsed: false,
+          ...(text ? { vectorText: text } : {}),
         };
       });
       if (!layers.length) {
@@ -1505,6 +1571,62 @@ export class StudioEngine {
 
   private isFolder(layer: InternalLayer): boolean {
     return layer.kind === 'folder';
+  }
+
+  /** True when a layer owns editable vector text (source of truth; canvas is its render cache). */
+  private isTextLayer(layer: InternalLayer): layer is InternalLayer & { vectorText: VectorTextData } {
+    return layer.kind === 'text' && !!layer.vectorText;
+  }
+
+  /** Render vector text at full document resolution into a fresh cache canvas. */
+  private renderVectorTextCanvas(data: VectorTextData): HTMLCanvasElement {
+    const canvas = makeCanvas(this.width, this.height);
+    const ctx = canvas.getContext('2d')!;
+    renderVectorText(ctx, data);
+    return canvas;
+  }
+
+  /** Replace a text layer's source and refresh its compositor/thumbnail cache. */
+  private setVectorTextLayer(layer: InternalLayer, data: VectorTextData) {
+    layer.kind = 'text';
+    layer.vectorText = data;
+    layer.canvas = this.renderVectorTextCanvas(data);
+  }
+
+  /** Convert editor options into persistent vector text data (default identity transform). */
+  private vectorTextFromOptions(opts: TextOptions): VectorTextData {
+    const base: VectorTextData = {
+      x: Number.isFinite(opts.x) ? opts.x : this.width / 2,
+      y: Number.isFinite(opts.y) ? opts.y : this.height / 2,
+      text: opts.text.slice(0, 1200),
+      fontFamily: opts.fontFamily || 'Manrope',
+      fontSize: clamp(Number(opts.fontSize) || 72, 4, 600),
+      bold: !!opts.bold,
+      italic: !!opts.italic,
+      color: opts.color ?? this.primary,
+      align: opts.align ?? 'left',
+      outline: !!opts.outline,
+      strokeColor: opts.strokeColor ?? this.secondary,
+      strokeWidth: Number.isFinite(Number(opts.strokeWidth)) ? Number(opts.strokeWidth) : Math.max(1.5, (opts.fontSize || 72) * 0.06),
+      vertical: !!opts.vertical,
+      letterSpacing: Number(opts.letterSpacing) || 0,
+      lineSpacing: Number(opts.lineSpacing) || 1,
+      background: opts.background ?? null,
+      rotation: 0,
+      scaleX: 1,
+      scaleY: 1,
+    };
+    return sanitizeVectorText(base) ?? base;
+  }
+
+  /** Notify that a vector text layer must be rasterized before a pixel tool can touch it. */
+  private blockTextLayerForPixels(layer: InternalLayer, action = 'paint on it'): boolean {
+    if (!this.isTextLayer(layer)) return false;
+    this.callbacks.onToast?.(
+      `"${layer.name}" is a vector text layer. Rasterize it in the Layer panel to ${action}.`,
+      'info',
+    );
+    return true;
   }
 
   /** Toast helper for drawing tools invoked while a folder row is selected. */
@@ -1610,6 +1732,7 @@ export class StudioEngine {
       parentId,
       locked: lockedOverride ? false : src.locked,
       canvas: folder ? makeCanvas(1, 1) : src.canvas,
+      ...(src.vectorText ? { vectorText: cloneVectorText(src.vectorText) } : {}),
     };
     const out: InternalLayer[] = [copy];
     for (const child of node.children) out.push(...this.cloneLayerSubtree(child, copy.id, false, lockedOverride));
@@ -1775,6 +1898,7 @@ export class StudioEngine {
 
   undo() {
     if (this.gesture) return;
+    if (this.transformSession) this.finishTransformSession(false);
     this.closePendingBeforeAction();
     this.filterPreview = null;
     const h = this.curHist();
@@ -1806,6 +1930,7 @@ export class StudioEngine {
 
   redo() {
     if (this.gesture) return;
+    if (this.transformSession) this.finishTransformSession(false);
     this.closePendingBeforeAction();
     this.filterPreview = null;
     const h = this.curHist();
@@ -1934,6 +2059,7 @@ export class StudioEngine {
     const layersInfo: LayerInfo[] = displayOrder.map(({ node, depth }) => {
       const l = node.layer;
       const folder = this.isFolder(l);
+      const textLayer = this.isTextLayer(l);
       return {
         id: l.id,
         name: l.name,
@@ -1944,12 +2070,13 @@ export class StudioEngine {
         alphaLock: l.alphaLock,
         clipping: l.clipping,
         thumbnail: folder ? '' : this.layerThumb(l),
-        kind: folder ? 'folder' : 'layer',
+        kind: folder ? 'folder' : textLayer ? 'text' : 'layer',
         parentId: l.parentId ?? null,
         depth,
         collapsed: folder ? l.collapsed !== false : false,
         childCount: folder ? node.children.length : 0,
         descendantCount: folder ? this.countTreeDescendants(node) : 0,
+        ...(textLayer ? { text: cloneVectorText(l.vectorText) } : {}),
       };
     });
 
@@ -2008,6 +2135,7 @@ export class StudioEngine {
       undoLabel: h.undo.length ? h.undo[h.undo.length - 1].label : null,
       redoLabel: h.redo.length ? h.redo[h.redo.length - 1].label : null,
       selectionActive: !!this.selection,
+      transformActive: !!this.transformSession,
       symmetry: this.symmetry,
       symmetryMode: this.symmetryMode,
       symmetryCount: this.symmetryCount,
@@ -2255,6 +2383,199 @@ export class StudioEngine {
         ctx.restore();
       }
     }
+    // Vector text selection frame: move / scale / rotate handles around the active text piece.
+    const overlayLayer = this.getActiveLayer(displayFrame);
+    if (
+      this.activeTool === 'text' &&
+      !this.playback.playing &&
+      overlayLayer &&
+      this.isTextLayer(overlayLayer) &&
+      (!this.gesture || this.gesture.kind === 'text-transform')
+    ) {
+      const data = overlayLayer.vectorText;
+      const quad = vectorTextQuad(data);
+      const z = Math.max(0.05, this.view.scale || 1);
+      const u = 1 / z;
+      const geo = vectorTextHandleGeometry(quad, z);
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      const traceQuad = () => {
+        ctx.beginPath();
+        ctx.moveTo(quad[0].x, quad[0].y);
+        ctx.lineTo(quad[1].x, quad[1].y);
+        ctx.lineTo(quad[2].x, quad[2].y);
+        ctx.lineTo(quad[3].x, quad[3].y);
+        ctx.closePath();
+      };
+      traceQuad();
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = 3.2 * u;
+      ctx.stroke();
+      ctx.strokeStyle = '#2f80ed';
+      ctx.lineWidth = 1.6 * u;
+      ctx.stroke();
+      // Rotate stem + handle
+      ctx.beginPath();
+      ctx.moveTo(geo.topMid.x, geo.topMid.y);
+      ctx.lineTo(geo.rotate.x, geo.rotate.y);
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = 3.2 * u;
+      ctx.stroke();
+      ctx.strokeStyle = '#2f80ed';
+      ctx.lineWidth = 1.6 * u;
+      ctx.stroke();
+      const drawCircle = (p: Point, r: number) => {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * u, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = '#2f80ed';
+        ctx.lineWidth = 1.6 * u;
+        ctx.stroke();
+      };
+      const drawSquare = (p: Point, half: number) => {
+        const h2 = half * u;
+        ctx.beginPath();
+        ctx.rect(p.x - h2, p.y - h2, h2 * 2, h2 * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = '#2f80ed';
+        ctx.lineWidth = 1.6 * u;
+        ctx.stroke();
+      };
+      drawCircle(geo.rotate, 7.5);
+      ctx.beginPath();
+      ctx.arc(geo.rotate.x, geo.rotate.y, 3.5 * u, 0.55, Math.PI * 1.7);
+      ctx.strokeStyle = '#2f80ed';
+      ctx.lineWidth = 1.6 * u;
+      ctx.stroke();
+      const ax = geo.rotate.x + 3.5 * u * Math.cos(0.55);
+      const ay = geo.rotate.y + 3.5 * u * Math.sin(0.55);
+      ctx.beginPath();
+      ctx.moveTo(ax - 2.7 * u, ay - 0.7 * u);
+      ctx.lineTo(ax, ay);
+      ctx.lineTo(ax + 0.2 * u, ay - 2.9 * u);
+      ctx.stroke();
+      for (let e = 0; e < 4; e++) drawCircle(geo.edges[e], 4.4);
+      for (let k = 0; k < 4; k++) drawSquare(quad[k], 5.4);
+      // Vector badge above the frame.
+      const topY = Math.min(...quad.map((p) => p.y));
+      const leftX = Math.min(...quad.map((p) => p.x));
+      const badgeW = 74 * u;
+      const badgeH = 18 * u;
+      const bx = leftX;
+      const by = topY - 25 * u;
+      ctx.fillStyle = '#2f80ed';
+      ctx.beginPath();
+      ctx.roundRect(bx, by, badgeW, badgeH, 5 * u);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.font = `700 ${10 * u}px Manrope, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Vector text', bx + badgeW / 2, by + badgeH / 2 + 0.5 * u);
+      ctx.restore();
+    }
+    // Gradient direction guide: a visible line with start/end pins and an arrow
+    // while dragging, so linear/radial gradients are easy to aim precisely.
+    if (this.gesture && this.gesture.kind === 'gradient' && !this.playback.playing) {
+      const gg = this.gesture;
+      let ex = gg.end.x;
+      let ey = gg.end.y;
+      if (gg.shift) {
+        const dx = ex - gg.start.x;
+        const dy = ey - gg.start.y;
+        const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+        const len = Math.hypot(dx, dy);
+        ex = gg.start.x + Math.cos(ang) * len;
+        ey = gg.start.y + Math.sin(ang) * len;
+      }
+      const dist = Math.hypot(ex - gg.start.x, ey - gg.start.y);
+      const z = Math.max(0.05, this.view.scale || 1);
+      const u = 1 / z;
+      const sx = gg.start.x;
+      const sy = gg.start.y;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (this.gradient.type === 'radial' && dist >= 1) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, dist, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(255,255,255,0.86)';
+        ctx.lineWidth = 3.5 * u;
+        ctx.setLineDash([6 * u, 5 * u]);
+        ctx.stroke();
+        ctx.strokeStyle = 'rgba(15,23,42,0.78)';
+        ctx.lineWidth = 1.5 * u;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      if (dist >= 1) {
+        const lg = ctx.createLinearGradient(sx, sy, ex, ey);
+        lg.addColorStop(0, colorToCss(this.gradient.reverse ? this.secondary : this.primary, 1));
+        lg.addColorStop(1, colorToCss(this.gradient.reverse ? this.primary : this.secondary, 1));
+        // White halo under the gradient-coloured guide line.
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+        ctx.lineWidth = 5 * u;
+        ctx.stroke();
+        ctx.strokeStyle = lg;
+        ctx.lineWidth = 2.6 * u;
+        ctx.stroke();
+        // Direction arrowhead sitting just before the end pin.
+        const ux = (ex - sx) / dist;
+        const uy = (ey - sy) / dist;
+        const tipX = ex - ux * 11 * u;
+        const tipY = ey - uy * 11 * u;
+        const baseX = tipX - ux * 10 * u;
+        const baseY = tipY - uy * 10 * u;
+        const nx = -uy;
+        const ny = ux;
+        for (const [w, col] of [
+          [5 * u, 'rgba(255,255,255,0.92)'],
+          [2.4 * u, '#0f172a'],
+        ] as const) {
+          ctx.beginPath();
+          ctx.moveTo(tipX + ux * w * 0.7, tipY + uy * w * 0.7);
+          ctx.lineTo(baseX + nx * 5 * u, baseY + ny * 5 * u);
+          ctx.lineTo(baseX - nx * 5 * u, baseY - ny * 5 * u);
+          ctx.closePath();
+          ctx.strokeStyle = col;
+          ctx.lineWidth = w;
+          ctx.stroke();
+        }
+      }
+      // Start pin: white ring with a filled center dot.
+      ctx.beginPath();
+      ctx.arc(sx, sy, 7.5 * u, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(15,23,42,0.9)';
+      ctx.lineWidth = 2 * u;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(sx, sy, 3.2 * u, 0, Math.PI * 2);
+      ctx.fillStyle = '#0f172a';
+      ctx.fill();
+      // End pin.
+      if (dist >= 1) {
+        ctx.beginPath();
+        ctx.arc(ex, ey, 8 * u, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.strokeStyle = '#2f80ed';
+        ctx.lineWidth = 2.4 * u;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(ex, ey, 3.4 * u, 0, Math.PI * 2);
+        ctx.fillStyle = '#2f80ed';
+        ctx.fill();
+      }
+      ctx.restore();
+    }
     void docToPx;
 
     // keep ants marching while a selection exists
@@ -2269,7 +2590,7 @@ export class StudioEngine {
 
   /**
    * Render a frame using the normal layer pipeline (blend modes, opacity, clipping).
-   * If `fit` is provided the frame is rendered scaled to fitÃ—fitHeight.
+   * If `fit` is provided the frame is rendered scaled to fitÃƒâ€”fitHeight.
    */
   private getFolderScratch(kind: 'base' | 'clipFolder' | 'group', depth: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
     const pool = kind === 'base' ? this.folderBaseScratch : kind === 'clipFolder' ? this.folderClipScratch : this.clipScratch;
@@ -2650,6 +2971,8 @@ export class StudioEngine {
     this.stopPlaybackInternal();
     this.pendingInteraction = null;
     this.filterPreview = null;
+    this.transformSession = null;
+    this.lastTextTap = null;
     this.mode = mode;
     // First visit to Animate: give the timeline its own layer stacks, starting
     // from a copy of the illustration. From then on both workspaces are separate.
@@ -2670,6 +2993,7 @@ export class StudioEngine {
       this.emitDoc();
     }
     if (this.gesture) this.finishGesture();
+    if (this.transformSession && tool !== 'select') this.finishTransformSession(true);
     this.activeTool = tool;
     if (tool !== 'brush') this.callbacks.onMixColor?.(null);
     this.updateCursor();
@@ -2880,6 +3204,7 @@ export class StudioEngine {
   /* ================================================================ */
 
   setActiveLayer(id: string) {
+    if (this.transformSession) this.finishTransformSession(true);
     if (this.inLayerTimeline()) {
       if (!this.layerTracks.some((t) => t.id === id)) return;
       this.activeTrackId = id;
@@ -3123,7 +3448,14 @@ export class StudioEngine {
       copy.keyframes = src.keyframes.map((k) => ({
         id: uid('kf'),
         frame: k.frame,
-        layer: { ...k.layer, id: copy.id, name: copy.name, locked: false, canvas: k.layer.canvas },
+        layer: {
+          ...k.layer,
+          id: copy.id,
+          name: copy.name,
+          locked: false,
+          canvas: k.layer.canvas,
+          ...(k.layer.vectorText ? { vectorText: cloneVectorText(k.layer.vectorText) } : {}),
+        },
       }));
       this.layerTracks.splice(idx + 1, 0, copy);
       this.activeTrackId = copy.id;
@@ -3308,6 +3640,7 @@ export class StudioEngine {
       alphaLock: false,
       visible: true,
       locked: lower.locked,
+      vectorText: undefined,
     };
     const sibsParent = siblings === tree.roots ? tree.roots : siblings;
     sibsParent.splice(sIdx - 1, 2, { layer: merged, children: [] });
@@ -3613,6 +3946,9 @@ export class StudioEngine {
       ? makeCanvas(this.width, this.height)
       : cloneCanvas(src ? src.layer.canvas : makeCanvas(this.width, this.height));
     const kf = this.makeTrackKeyframe(track, targetCol, canvas);
+    if (!blank && src && this.isTextLayer(src.layer)) {
+      this.setVectorTextLayer(kf.layer, cloneVectorText(src.layer.vectorText));
+    }
     track.keyframes.push(kf);
     track.keyframes.sort((a, b) => a.frame - b.frame);
     if (insertColumn) this.activeColumn = clamp(targetCol, 0, this.layerFrameCount - 1);
@@ -3641,6 +3977,8 @@ export class StudioEngine {
     const prev = this.snapshot();
     if (col === 0) {
       kf.layer.canvas = makeCanvas(this.width, this.height);
+      kf.layer.kind = 'layer';
+      kf.layer.vectorText = undefined;
       this.ghostKey = '';
       this.pushHistory('Clear keyframe', prev, this.layerBytes());
     } else {
@@ -3806,7 +4144,7 @@ export class StudioEngine {
       const layers = cur.layers.map((l) => {
         const nid = uid('ly');
         idMap.set(l.id, nid);
-        return { ...l, id: nid, parentId: l.parentId ?? null, locked: false, canvas: this.isFolder(l) ? makeCanvas(1, 1) : l.canvas };
+        return { ...l, id: nid, parentId: l.parentId ?? null, locked: false, canvas: this.isFolder(l) ? makeCanvas(1, 1) : l.canvas, ...(l.vectorText ? { vectorText: cloneVectorText(l.vectorText) } : {}) };
       });
       cur.layers.forEach((l, i) => {
         layers[i].parentId = l.parentId ? idMap.get(l.parentId) ?? null : null;
@@ -3840,7 +4178,7 @@ export class StudioEngine {
     const layers = src.layers.map((l) => {
       const nid = uid('ly');
       idMap.set(l.id, nid);
-      return { ...l, id: nid, parentId: l.parentId ?? null, locked: false, canvas: this.isFolder(l) ? makeCanvas(1, 1) : l.canvas };
+      return { ...l, id: nid, parentId: l.parentId ?? null, locked: false, canvas: this.isFolder(l) ? makeCanvas(1, 1) : l.canvas, ...(l.vectorText ? { vectorText: cloneVectorText(l.vectorText) } : {}) };
     });
     src.layers.forEach((l, i) => {
       layers[i].parentId = l.parentId ? idMap.get(l.parentId) ?? null : null;
@@ -4032,10 +4370,10 @@ export class StudioEngine {
     // cursor ring is handled in React; nothing to do for the engine
   };
 
-  private eventPressure(e: PointerEvent): number {
+  private eventPressure(e: PointerEvent, fallback = 0.55): number {
     if (e.pointerType === 'pen') {
       if (e.pressure > 0.001) return clamp(e.pressure, 0.05, 1);
-      return 0.55;
+      return fallback;
     }
     return 0.78;
   }
@@ -4145,22 +4483,17 @@ export class StudioEngine {
     }
 
     if (this.activeTool === 'text') {
-      const layer = this.getActiveLayer();
-      if (!layer) {
-        this.toastFolderSelected();
-        return;
-      }
-      if (layer.locked) {
-        this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to add text.', 'info');
-        return;
-      }
-      this.callbacks.onRequestText?.({ x: pt.x, y: pt.y });
+      this.startTextPointer(e, pt);
       return;
     }
 
     const layer = this.getActiveLayer();
     if (!layer) {
       this.toastFolderSelected();
+      return;
+    }
+    if (this.isTextLayer(layer)) {
+      this.blockTextLayerForPixels(layer, 'paint on it');
       return;
     }
     if (layer.locked) {
@@ -4285,7 +4618,7 @@ export class StudioEngine {
       startY: e.clientY,
     };
     const delayMs = Math.round(clamp(this.touchSettings.quickEyedropperDelay, 0.1, 2) * 1000);
-    this.showHoldCharging(e.clientX, e.clientY, delayMs, 'pointer');
+    // Nothing is shown while waiting: the indicator only appears once the hold time is reached.
     this.pointerHoldTimer = window.setTimeout(() => this.activatePointerHold(e.pointerId), delayMs);
   }
 
@@ -4384,7 +4717,6 @@ export class StudioEngine {
     ) {
       this.touchSession.longPressCandidate = true;
       const delayMs = Math.round(clamp(this.touchSettings.quickEyedropperDelay, 0.1, 2) * 1000);
-      this.showHoldCharging(e.clientX, e.clientY, delayMs, 'touch');
       this.touchLongPressTimer = window.setTimeout(() => this.activateTouchLongPress(e.pointerId), delayMs);
     }
   }
@@ -4535,6 +4867,11 @@ export class StudioEngine {
         this.restoreSelectionState(g.previousSel);
         selectionChanged = true;
         break;
+      case 'text-transform':
+        g.layer.vectorText = g.original;
+        g.layer.canvas = g.originalCanvas;
+        this.ghostKey = '';
+        break;
       case 'select-new':
         this.restoreSelectionState(g.previous);
         selectionChanged = true;
@@ -4578,6 +4915,9 @@ export class StudioEngine {
     if (!this.gesture && !e.buttons && this.activeTool === 'select' && this.selection && !this.playback.playing) {
       this.updateSelectionHoverCursor(e);
     }
+    if (!this.gesture && !e.buttons && this.activeTool === 'text' && !this.playback.playing && e.pointerType !== 'touch') {
+      this.updateTextHoverCursor(e);
+    }
     this.handleGestureMove(e);
   };
 
@@ -4615,7 +4955,7 @@ export class StudioEngine {
         const events: PointerEvent[] = coalesced.length ? coalesced : [e];
         for (const ev of events) {
           const pt = this.clientToDoc(ev.clientX, ev.clientY);
-          this.processStrokePoint(g, pt, this.eventPressure(ev));
+          this.processStrokePoint(g, pt, this.eventPressure(ev, g.targetPressure));
         }
         if (g.dirty) this.requestRender();
         return;
@@ -4653,6 +4993,10 @@ export class StudioEngine {
         g.shift = e.shiftKey;
         this.redrawGradient(g);
         this.requestRender();
+        return;
+      }
+      case 'text-transform': {
+        this.applyTextTransformInput(g, this.clientToDoc(e.clientX, e.clientY), e.shiftKey);
         return;
       }
       case 'select-new': {
@@ -4728,9 +5072,12 @@ export class StudioEngine {
     const g = this.gesture;
     if (!g || g.pointerId !== e.pointerId) return;
     if (g.kind === 'stroke') {
-      // finalise with the exact pointer-up position
+      // Finalise with the exact pointer-up position. Stylus pointerup often
+      // reports zero pressure; keep the last real pen pressure so the end cap
+      // stays flush with the line instead of swelling into a blotch dot.
       const pt = this.clientToDoc(e.clientX, e.clientY);
-      this.processStrokePoint(g, pt, this.eventPressure(e), true);
+      const finalPressure = e.pointerType === 'pen' ? g.targetPressure : this.eventPressure(e, g.targetPressure);
+      this.processStrokePoint(g, pt, finalPressure, true);
     } else if (g.kind === 'smudge') {
       this.processSmudgePoint(g, this.clientToDoc(e.clientX, e.clientY));
     } else if (g.kind === 'liquify') {
@@ -4744,6 +5091,8 @@ export class StudioEngine {
       g.end = this.clientToDoc(e.clientX, e.clientY);
       g.shift = e.shiftKey;
       this.redrawGradient(g);
+    } else if (g.kind === 'text-transform') {
+      this.applyTextTransformInput(g, this.clientToDoc(e.clientX, e.clientY), e.shiftKey);
     } else if (g.kind === 'select-new' && g.lasso) {
       const pt = this.clientToDoc(e.clientX, e.clientY);
       const last = g.points[g.points.length - 1];
@@ -4913,6 +5262,17 @@ export class StudioEngine {
         this.requestRender();
         break;
       }
+      case 'text-transform': {
+        if (g.moved) {
+          const label = g.mode === 'move' ? 'Move text' : g.mode === 'rotate' ? 'Rotate text' : 'Scale text';
+          this.pushHistory(label, g.prev, 0);
+        } else {
+          g.layer.vectorText = g.original;
+          g.layer.canvas = g.originalCanvas;
+          this.requestRender();
+        }
+        break;
+      }
       case 'select-transform': {
         if (g.moved) {
           if (g.homography) this.renderTransform(g, true);
@@ -4925,7 +5285,15 @@ export class StudioEngine {
                 : g.mode === 'perspective'
                   ? 'Perspective transform'
                   : 'Scale selection';
-          this.pushHistory(label, g.prev, 0);
+          if (this.transformSession) {
+            // Defer history until Done; Cancel restores the session baseline.
+            this.transformSession.dirty = true;
+            this.ghostKey = '';
+            this.emitDoc();
+            this.requestRender();
+          } else {
+            this.pushHistory(label, g.prev, 0);
+          }
         } else {
           g.layer.canvas = g.original;
           this.restoreSelectionState(g.previousSel);
@@ -4965,11 +5333,12 @@ export class StudioEngine {
     sctx.shadowColor = 'transparent';
     sctx.clearRect(0, 0, this.width, this.height);
 
-    const pressure = this.eventPressure(e);
+    const pressure = this.eventPressure(e, 0.5);
     let g: StrokeGesture;
     if (erase) {
       const er = this.eraser;
       g = {
+        pendingStart: e.pointerType === 'pen' && e.pressure <= 0.001 && (er.pressureSize || er.pressureOpacity),
         kind: 'stroke',
         pointerId: e.pointerId,
         tool,
@@ -5010,6 +5379,7 @@ export class StudioEngine {
           : { r: this.primary.r / 255, g: this.primary.g / 255, b: this.primary.b / 255, a: clamp(mix.load / 100, 0, 1) }
         : null;
       g = {
+        pendingStart: e.pointerType === 'pen' && e.pressure <= 0.001 && (b.pressureSize || b.pressureOpacity),
         kind: 'stroke',
         pointerId: e.pointerId,
         tool,
@@ -5061,8 +5431,13 @@ export class StudioEngine {
     }
     this.gesture = g;
 
-    // Initial dab right under the pointer for a responsive start.
-    if (g.mixer) {
+    // Initial dab right under the pointer for a responsive start. If a stylus
+    // reports no pressure yet on pointerdown, defer the first dab until the
+    // first real pressure sample so the cap matches the stroke body instead of
+    // stamping an oversized blotch dot.
+    if (g.pendingStart) {
+      g.dirty = false;
+    } else if (g.mixer) {
       this.mixerDab(g, pt.x, pt.y, g.pressure);
       g.changed = true;
       g.dirty = false;
@@ -5112,8 +5487,24 @@ export class StudioEngine {
   }
 
   private processStrokePoint(g: StrokeGesture, raw: Point, pressure: number, final = false) {
+    const pendingStartAt = g.pendingStart ? { ...g.raw } : null;
     g.raw = raw;
     g.targetPressure = clamp(pressure, 0.02, 1);
+    if (pendingStartAt) {
+      // First real pressure sample: lay the starting dab with the same pressure
+      // as the line body, then snap pressure to it so there is no taper blob.
+      g.pendingStart = false;
+      g.pressure = g.targetPressure;
+      if (g.mixer) {
+        this.mixerDab(g, pendingStartAt.x, pendingStartAt.y, g.pressure);
+        g.changed = true;
+      } else {
+        const startR = effectiveRadius(g.baseSize, g.pressure, g.pressureSize);
+        this.stampBuffer(g, pendingStartAt.x, pendingStartAt.y, startR, g.pressure);
+        g.changed = true;
+        g.dirty = true;
+      }
+    }
     const factor = final ? 1 : 1 - clamp(g.stabilizer, 0, 0.95) * 0.94;
     g.smoothPrev = { ...g.smooth };
     g.smooth = {
@@ -5936,6 +6327,17 @@ export class StudioEngine {
     const working = cloneCanvas(original);
     layer.canvas = working;
     const mode = this.liquify.mode === 'twirl' || this.liquify.mode === 'pinch' || this.liquify.mode === 'bloat' ? this.liquify.mode : 'push';
+    const W = this.width;
+    const H = this.height;
+    const origData = original.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, W, H);
+    const mapX = new Float32Array(W * H);
+    const mapY = new Float32Array(W * H);
+    for (let y = 0, i = 0; y < H; y++) {
+      for (let x = 0; x < W; x++, i++) {
+        mapX[i] = x + 0.5;
+        mapY[i] = y + 0.5;
+      }
+    }
     const g: LiquifyGesture = {
       kind: 'liquify',
       pointerId: e.pointerId,
@@ -5944,6 +6346,9 @@ export class StudioEngine {
       layer,
       original,
       working,
+      origData,
+      mapX,
+      mapY,
       last: { ...pt },
       carry: 0,
       size: clamp(this.liquify.size, 8, 240),
@@ -5998,9 +6403,11 @@ export class StudioEngine {
     const r = Math.max(2, g.size / 2);
     if (cx + r < 0 || cy + r < 0 || cx - r > W || cy - r > H) return;
     const mode = g.mode;
+    const stepLen = Math.hypot(moveX, moveY);
+    // Region wide enough to read the pre-dab warp field at every displaced sample.
     const reach =
       mode === 'push'
-        ? Math.max(r + Math.hypot(moveX, moveY) * g.strength + 2, r * 1.05 + 2)
+        ? Math.max(r + stepLen * g.strength + 2, r * 1.05 + 2)
         : mode === 'twirl'
           ? r * 1.16 + 2
           : mode === 'pinch'
@@ -6021,8 +6428,18 @@ export class StudioEngine {
     } catch {
       return;
     }
-    const src = img.data;
-    const out = new Uint8ClampedArray(src);
+    const out = img.data;
+    // Snapshot the old warp field for this region so every new sample composes
+    // from the state before this dab instead of reading half-updated entries.
+    const prevMapX = new Float32Array(pw * ph);
+    const prevMapY = new Float32Array(pw * ph);
+    for (let yy = 0; yy < ph; yy++) {
+      const srcRow = (y0 + yy) * W + x0;
+      const dstRow = yy * pw;
+      prevMapX.set(g.mapX.subarray(srcRow, srcRow + pw), dstRow);
+      prevMapY.set(g.mapY.subarray(srcRow, srcRow + pw), dstRow);
+    }
+    const orig = g.origData.data;
     const dbox = Math.ceil(r) + 1;
     const bx0 = Math.max(x0, Math.floor(cx - dbox));
     const by0 = Math.max(y0, Math.floor(cy - dbox));
@@ -6035,6 +6452,7 @@ export class StudioEngine {
     const pushY = mode === 'push' ? moveY * g.strength : 0;
     const selection = this.selection;
     const alphaLock = g.layer.alphaLock;
+
     for (let py = by0; py < by1; py++) {
       const fy = py + 0.5;
       const oy = fy - cy;
@@ -6048,6 +6466,7 @@ export class StudioEngine {
         const t = 1 - d / r;
         const fall = t * t * (3 - 2 * t);
         if (fall <= 0) continue;
+        // Backward displacement: where this output pixel samples the pre-dab image.
         let sx = fx;
         let sy = fy;
         if (mode === 'push') {
@@ -6064,43 +6483,86 @@ export class StudioEngine {
           sx = cx + ox * f;
           sy = cy + oy * f;
         }
-        const lx = sx - x0 - 0.5;
-        const ly = sy - y0 - 0.5;
-        const ix = Math.floor(lx);
-        const iy = Math.floor(ly);
-        const tx = lx - ix;
-        const ty = ly - iy;
+        // Bilinear lookup in the pre-dab warp field at (sx, sy).
+        const lfx = sx - x0 - 0.5;
+        const lfy = sy - y0 - 0.5;
+        const ix = Math.floor(lfx);
+        const iy = Math.floor(lfy);
+        const tx = lfx - ix;
+        const ty = lfy - iy;
+        let sampleX = sx;
+        let sampleY = sy;
+        let fieldOk = false;
+        if (ix >= 0 && iy >= 0 && ix + 1 < pw && iy + 1 < ph) {
+          const i00 = iy * pw + ix;
+          const i10 = i00 + 1;
+          const i01 = i00 + pw;
+          const i11 = i01 + 1;
+          const w00 = (1 - tx) * (1 - ty);
+          const w10 = tx * (1 - ty);
+          const w01 = (1 - tx) * ty;
+          const w11 = tx * ty;
+          sampleX = prevMapX[i00] * w00 + prevMapX[i10] * w10 + prevMapX[i01] * w01 + prevMapX[i11] * w11;
+          sampleY = prevMapY[i00] * w00 + prevMapY[i10] * w10 + prevMapY[i01] * w01 + prevMapY[i11] * w11;
+          fieldOk = true;
+        }
+        if (!fieldOk) {
+          sampleX = clamp(sx, 0.5, W - 0.5);
+          sampleY = clamp(sy, 0.5, H - 0.5);
+        }
+        const fieldIdx = (py - y0) * pw + (px - x0);
+        g.mapX[py * W + px] = sampleX;
+        g.mapY[py * W + px] = sampleY;
+
+        // Bilinear sample of the untouched original at the accumulated field coordinate.
+        const ofx = sampleX - 0.5;
+        const ofy = sampleY - 0.5;
+        const oix = Math.floor(ofx);
+        const oiy = Math.floor(ofy);
+        const otx = ofx - oix;
+        const oty = ofy - oiy;
         let pr = 0;
         let pg = 0;
         let pb = 0;
         let pa = 0;
         for (let nj = 0; nj <= 1; nj++) {
-          const yy = iy + nj;
-          if (yy < 0 || yy >= ph) continue;
-          const wy = nj === 0 ? 1 - ty : ty;
+          const yy = oiy + nj;
+          if (yy < 0 || yy >= H) continue;
+          const wy = nj === 0 ? 1 - oty : oty;
           for (let ni = 0; ni <= 1; ni++) {
-            const xx = ix + ni;
-            if (xx < 0 || xx >= pw) continue;
-            const wx = ni === 0 ? 1 - tx : tx;
+            const xx = oix + ni;
+            if (xx < 0 || xx >= W) continue;
+            const wx = ni === 0 ? 1 - otx : otx;
             const wgt = wx * wy;
             if (wgt <= 0) continue;
-            const si = (yy * pw + xx) * 4;
-            const a = (src[si + 3] / 255) * wgt;
-            pr += (src[si] / 255) * a;
-            pg += (src[si + 1] / 255) * a;
-            pb += (src[si + 2] / 255) * a;
+            const si = (yy * W + xx) * 4;
+            const a = (orig[si + 3] / 255) * wgt;
+            pr += (orig[si] / 255) * a;
+            pg += (orig[si + 1] / 255) * a;
+            pb += (orig[si + 2] / 255) * a;
             pa += a;
           }
         }
-        if (pa <= 0.0001) continue;
-        const di = ((py - y0) * pw + (px - x0)) * 4;
+        const di = fieldIdx * 4;
         if (alphaLock) {
-          const keepA = src[di + 3] / 255;
-          if (keepA <= 0.0001) continue;
-          out[di] = clamp((pr / pa) * 255, 0, 255);
-          out[di + 1] = clamp((pg / pa) * 255, 0, 255);
-          out[di + 2] = clamp((pb / pa) * 255, 0, 255);
-          out[di + 3] = src[di + 3];
+          const keepA = orig[(py * W + px) * 4 + 3];
+          if (keepA <= 0 || pa <= 0.0001) {
+            out[di] = 0;
+            out[di + 1] = 0;
+            out[di + 2] = 0;
+            out[di + 3] = keepA;
+          } else {
+            out[di] = clamp((pr / pa) * 255, 0, 255);
+            out[di + 1] = clamp((pg / pa) * 255, 0, 255);
+            out[di + 2] = clamp((pb / pa) * 255, 0, 255);
+            out[di + 3] = keepA;
+          }
+        } else if (pa <= 0.0001) {
+          // Pushed into transparent space: clear the pixel rather than leaving a ghost trail.
+          out[di] = 0;
+          out[di + 1] = 0;
+          out[di + 2] = 0;
+          out[di + 3] = 0;
         } else {
           out[di] = clamp((pr / pa) * 255, 0, 255);
           out[di + 1] = clamp((pg / pa) * 255, 0, 255);
@@ -6485,7 +6947,7 @@ export class StudioEngine {
     let ex = g.end.x;
     let ey = g.end.y;
     if (g.shift) {
-      // constrain to horizontal, vertical or 45Â° like most art tools
+      // constrain to horizontal, vertical or 45Ã‚Â° like most art tools
       const dx = ex - g.start.x;
       const dy = ey - g.start.y;
       const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
@@ -6664,7 +7126,7 @@ export class StudioEngine {
     }
     const color: ColorValue = { r: d[0], g: d[1], b: d[2], a: d[3] / 255 };
     if (color.a < 0.02) {
-      this.callbacks.onToast?.('That spot is transparent — try sampling an opaque pixel.', 'info');
+      this.callbacks.onToast?.('That spot is transparent â€” try sampling an opaque pixel.', 'info');
       return null;
     }
     this.primary = { ...color, a: color.a < 0.98 ? 1 : color.a };
@@ -6682,6 +7144,7 @@ export class StudioEngine {
     this.selectionPath = null;
     this.selectionMask = null;
     this.selectionMaskCanvas = null;
+    this.selectionInverted = false;
   }
 
   private captureSelectionState(): SelectionSnapshot {
@@ -6692,6 +7155,7 @@ export class StudioEngine {
       path: this.selectionPath,
       mask: this.selectionMask,
       maskCanvas: this.selectionMaskCanvas,
+      inverted: this.selectionInverted,
     };
   }
 
@@ -6706,6 +7170,7 @@ export class StudioEngine {
     this.selectionPath = snap.path;
     this.selectionMask = snap.mask;
     this.selectionMaskCanvas = snap.maskCanvas;
+    this.selectionInverted = snap.inverted;
   }
 
   /** Oriented selection frame [TL, TR, BR, BL]; falls back to the bounding rect. */
@@ -6776,11 +7241,18 @@ export class StudioEngine {
     this.selectionPath = path;
     this.selectionMask = mask;
     this.selectionMaskCanvas = maskCanvas;
+    this.selectionInverted = false;
   }
 
   /** True when a document-space point lies inside the active selection. */
   private isPointSelected(pt: Point): boolean {
     if (!this.selection) return false;
+    if (this.selectionMask) {
+      const x = Math.floor(pt.x);
+      const y = Math.floor(pt.y);
+      if (x < 0 || y < 0 || x >= this.width || y >= this.height) return false;
+      return this.selectionMask[y * this.width + x] === 1;
+    }
     if (this.selectionPoints) return pointInPolygon(this.selectionPoints, pt);
     return pointInRect(pt, this.selection);
   }
@@ -6799,7 +7271,8 @@ export class StudioEngine {
   private clipSelection(ctx: CanvasRenderingContext2D) {
     if (!this.selection) return;
     if (this.selectionPath) {
-      ctx.clip(this.selectionPath);
+      // Even-odd lets inverted selections clip out their inner hole.
+      ctx.clip(this.selectionPath, 'evenodd');
     } else {
       const r = rectFromSel(this.selection, this.width, this.height);
       ctx.beginPath();
@@ -6852,12 +7325,20 @@ export class StudioEngine {
   /** Cut the selected pixels into a floating canvas and prepare a transform session. */
   private liftSelectionForTransform(): SelectionTransformBase | null {
     if (!this.selection) return null;
+    if (this.selectionInverted) {
+      this.callbacks.onToast?.('Invert Selection is active. Invert it back or deselect before transforming.', 'info');
+      return null;
+    }
     const baseQuad = this.getSelectionQuad();
     if (!baseQuad || !quadIsConvex(baseQuad)) return null;
     const frame = this.getActiveFrame();
     const layer = this.getActiveLayer(frame);
     if (!layer) {
       this.toastFolderSelected();
+      return null;
+    }
+    if (this.isTextLayer(layer)) {
+      this.blockTextLayerForPixels(layer, 'move or transform its pixels');
       return null;
     }
     if (layer.locked) {
@@ -7283,7 +7764,14 @@ export class StudioEngine {
     this.updateSelectionFromTransform(base, next.quad, next.affine, next.homography, null);
     this.renderTransform(state, true);
     this.antsStart = performance.now();
-    this.pushHistory(label, base.prev, 0);
+    if (this.transformSession) {
+      this.transformSession.dirty = true;
+      this.ghostKey = '';
+      this.emitDoc();
+      this.requestRender();
+    } else {
+      this.pushHistory(label, base.prev, 0);
+    }
     return true;
   }
 
@@ -7330,6 +7818,10 @@ export class StudioEngine {
         return;
       }
     }
+    if (this.transformSession) {
+      this.callbacks.onToast?.('Finish the transform with Done (Enter) or Cancel (Esc) before making a new selection.', 'info');
+      return;
+    }
     // Start a new rectangle or freehand lasso selection.
     const previous = this.captureSelectionState();
     if (this.selection) {
@@ -7348,6 +7840,7 @@ export class StudioEngine {
   }
 
   deselect() {
+    if (this.transformSession) this.finishTransformSession(true);
     if (!this.selection) return;
     this.clearSelectionState();
     this.emitDoc();
@@ -7355,12 +7848,199 @@ export class StudioEngine {
   }
 
   selectAll() {
+    if (this.transformSession) this.finishTransformSession(true);
     if (this.gesture) return;
     this.clearSelectionState();
     this.selection = { x: 0, y: 0, w: this.width, h: this.height };
     this.antsStart = performance.now();
     this.emitDoc();
     this.requestRender();
+  }
+
+  /**
+   * Toggle Invert Selection: the area outside the current outline becomes the
+   * active region (and toggling again restores the original shape). The
+   * combined even-odd path drives marching ants, clipping and pixel masks.
+   */
+  invertSelection(): boolean {
+    if (this.gesture) return false;
+    if (this.transformSession) {
+      this.callbacks.onToast?.('Finish or cancel the transform before inverting the selection.', 'info');
+      return false;
+    }
+    if (!this.selection) {
+      this.callbacks.onToast?.('Select an area first (M), then invert it.', 'info');
+      return false;
+    }
+    const W = this.width;
+    const H = this.height;
+    const outer = new Path2D();
+    outer.rect(0, 0, W, H);
+    let region: Path2D;
+    if (this.selectionPath) {
+      region = this.selectionPath;
+    } else {
+      region = new Path2D();
+      const r = rectFromSel(this.selection, W, H);
+      region.rect(r.x, r.y, r.w, r.h);
+    }
+    const next = new Path2D();
+    next.addPath(outer);
+    next.addPath(region);
+    // Rasterise the even-odd complement into a full-canvas mask.
+    const maskCanvas = makeCanvas(W, H);
+    const mctx = maskCanvas.getContext('2d', { willReadFrequently: true })!;
+    mctx.fillStyle = '#ffffff';
+    mctx.fill(next, 'evenodd');
+    const md = mctx.getImageData(0, 0, W, H).data;
+    const mask = new Uint8Array(W * H);
+    let any = false;
+    for (let i = 0, p = 3; i < mask.length; i++, p += 4) {
+      if (md[p] > 0) {
+        mask[i] = 1;
+        any = true;
+      }
+    }
+    if (!any) {
+      this.callbacks.onToast?.('Inverting removes the whole selection here. Use Deselect instead.', 'info');
+      return false;
+    }
+    this.selection = { x: 0, y: 0, w: W, h: H };
+    this.selectionPoints = null;
+    this.selectionQuad = null;
+    this.selectionPath = next;
+    this.selectionMask = mask;
+    this.selectionMaskCanvas = maskCanvas;
+    this.selectionInverted = !this.selectionInverted;
+    this.antsStart = performance.now();
+    this.emitDoc();
+    this.requestRender();
+    return true;
+  }
+
+  /** Fill the active selection with the primary color (or a supplied color) as one undoable step. */
+  fillSelection(color: ColorValue = this.primary, label = 'Fill selection'): boolean {
+    if (this.transformSession) {
+      this.callbacks.onToast?.('Finish or cancel the transform before filling the selection.', 'info');
+      return false;
+    }
+    if (!this.selection) {
+      this.callbacks.onToast?.('Select an area first (M).', 'info');
+      return false;
+    }
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) {
+      this.toastFolderSelected();
+      return false;
+    }
+    if (this.isTextLayer(layer)) {
+      this.blockTextLayerForPixels(layer, 'fill the selection on it');
+      return false;
+    }
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked.', 'info');
+      return false;
+    }
+    const prev = this.snapshot();
+    const working = cloneCanvas(layer.canvas);
+    const wctx = working.getContext('2d')!;
+    wctx.save();
+    this.clipSelection(wctx);
+    wctx.globalAlpha = clamp(Number.isFinite(color.a) ? color.a : 1, 0, 1);
+    wctx.globalCompositeOperation = layer.alphaLock ? 'source-atop' : 'source-over';
+    wctx.fillStyle = colorToCss(color, 1);
+    wctx.fillRect(0, 0, this.width, this.height);
+    wctx.restore();
+    layer.canvas = working;
+    this.ghostKey = '';
+    this.pushHistory(label, prev, 0);
+    return true;
+  }
+
+  /**
+   * Enter a persistent transform session for the active selection. Handles,
+   * quick Rotate/Scale/Flip and body drags preview freely; Done commits one
+   * undoable/timelapse-aware Transform selection step and Cancel restores the
+   * original pixels and selection.
+   */
+  beginTransformSession(): boolean {
+    if (this.transformSession) return true;
+    if (this.gesture) return false;
+    if (!this.selection) {
+      this.callbacks.onToast?.('Select an area first (M).', 'info');
+      return false;
+    }
+    if (this.selectionInverted) {
+      this.callbacks.onToast?.('Invert Selection is active. Invert it back or deselect before transforming.', 'info');
+      return false;
+    }
+    const frame = this.getActiveFrame();
+    const layer = this.getActiveLayer(frame);
+    if (!layer) {
+      this.toastFolderSelected();
+      return false;
+    }
+    if (this.isTextLayer(layer)) {
+      this.blockTextLayerForPixels(layer, 'move or transform its pixels');
+      return false;
+    }
+    if (layer.locked) {
+      this.callbacks.onToast?.('This layer is locked. Unlock it to move or transform pixels.', 'info');
+      return false;
+    }
+    const baseQuad = this.getSelectionQuad();
+    if (!baseQuad || !quadIsConvex(baseQuad)) return false;
+    const baseline = this.snapshot();
+    this.transformSession = {
+      baseline,
+      layer,
+      originalCanvas: layer.canvas,
+      previousSel: this.captureSelectionState(),
+      dirty: false,
+    };
+    if (this.activeTool !== 'select') {
+      this.activeTool = 'select';
+      this.callbacks.onToolChange?.('select');
+    }
+    this.updateCursor();
+    this.emitDoc();
+    this.requestRender();
+    return true;
+  }
+
+  getTransformSessionActive(): boolean {
+    return !!this.transformSession;
+  }
+
+  /** Commit or discard the active transform session. */
+  finishTransformSession(commit = true): boolean {
+    const session = this.transformSession;
+    if (!session) return false;
+    if (this.gesture) this.finishGesture();
+    if (!commit) {
+      session.layer.canvas = session.originalCanvas;
+      this.restoreSelectionState(session.previousSel);
+      this.transformSession = null;
+      this.ghostKey = '';
+      this.emitDoc();
+      this.requestRender();
+      return true;
+    }
+    this.transformSession = null;
+    if (session.dirty) {
+      // The session baseline is the pre-transform snapshot; the current layer
+      // already holds the final preview pixels, so one history entry covers it.
+      this.pushHistory('Transform selection', session.baseline, 0);
+    } else {
+      this.emitDoc();
+      this.requestRender();
+    }
+    return true;
+  }
+
+  cancelTransformSession(): boolean {
+    return this.finishTransformSession(false);
   }
 
   copySelection(): boolean {
@@ -7400,6 +8080,10 @@ export class StudioEngine {
   }
 
   cutSelection() {
+    if (this.transformSession) {
+      this.callbacks.onToast?.('Finish or cancel the transform before cutting the selection.', 'info');
+      return;
+    }
     if (!this.selection) {
       this.callbacks.onToast?.('Select an area first (M).', 'info');
       return;
@@ -7407,6 +8091,10 @@ export class StudioEngine {
     const frame = this.getActiveFrame();
     const layer = this.getActiveLayer(frame);
     if (!layer) return;
+    if (this.isTextLayer(layer)) {
+      this.blockTextLayerForPixels(layer, 'cut pixels from it');
+      return;
+    }
     if (layer.locked) {
       this.callbacks.onToast?.('This layer is locked.', 'info');
       return;
@@ -7416,10 +8104,18 @@ export class StudioEngine {
   }
 
   clearSelectionPixels(label = 'Clear selection', keepSelection = true) {
+    if (this.transformSession) {
+      this.callbacks.onToast?.('Finish or cancel the transform before clearing selected pixels.', 'info');
+      return;
+    }
     if (!this.selection) return;
     const frame = this.getActiveFrame();
     const layer = this.getActiveLayer(frame);
     if (!layer) return;
+    if (this.isTextLayer(layer)) {
+      this.blockTextLayerForPixels(layer, 'clear pixels from it');
+      return;
+    }
     if (layer.locked) {
       this.callbacks.onToast?.('This layer is locked.', 'info');
       return;
@@ -7450,6 +8146,10 @@ export class StudioEngine {
   }
 
   pasteClipboard() {
+    if (this.transformSession) {
+      this.callbacks.onToast?.('Finish or cancel the transform before pasting.', 'info');
+      return;
+    }
     if (!this.clipboard) {
       this.callbacks.onToast?.('Nothing to paste yet. Copy a selection first (Ctrl+C) or paste an image from your clipboard.', 'info');
       return;
@@ -7457,6 +8157,10 @@ export class StudioEngine {
     const frame = this.getActiveFrame();
     const layer = this.getActiveLayer(frame);
     if (!layer) return;
+    if (this.isTextLayer(layer)) {
+      this.blockTextLayerForPixels(layer, 'paste pixels onto it');
+      return;
+    }
     if (layer.locked) {
       this.callbacks.onToast?.('This layer is locked.', 'info');
       return;
@@ -7536,7 +8240,7 @@ export class StudioEngine {
         this.clearSelectionState();
         this.ghostKey = '';
         this.pushHistory('Import image', prev, this.layerBytes());
-        this.callbacks.onToast?.(`Added “${cleanName}” as a new layer.`, 'success');
+        this.callbacks.onToast?.(`Added â€œ${cleanName}â€ as a new layer.`, 'success');
         return;
       }
       const frame = this.getActiveFrame();
@@ -7560,7 +8264,7 @@ export class StudioEngine {
       this.clearSelectionState();
       this.ghostKey = '';
       this.pushHistory('Import image', prev, this.layerBytes());
-      this.callbacks.onToast?.(`Added “${cleanName}” as a new layer.`, 'success');
+      this.callbacks.onToast?.(`Added â€œ${cleanName}â€ as a new layer.`, 'success');
     } catch (err) {
       console.error(err);
       this.callbacks.onToast?.('That file could not be read as an image.', 'error');
@@ -7571,25 +8275,336 @@ export class StudioEngine {
   /*  Text                                                            */
   /* ================================================================ */
 
-  commitText(opts: TextOptions) {
-    if (!opts.text.trim()) return;
-    this.closePendingBeforeAction();
+  /** Vector text source of the active text layer (or a specific text layer id), as a defensive copy. */
+  getVectorText(layerId?: string): VectorTextData | null {
     const frame = this.getActiveFrame();
-    const layer = this.getActiveLayer(frame);
-    if (!layer) return;
-    if (layer.locked) {
-      this.callbacks.onToast?.('This layer is locked.', 'info');
+    const id = layerId ?? frame.activeLayerId;
+    const layer = frame.layers.find((l) => l.id === id);
+    if (!layer || !this.isTextLayer(layer)) return null;
+    return cloneVectorText(layer.vectorText);
+  }
+
+  /** Oriented world-space bounding quad [TL, TR, BR, BL] of the active text piece, for UI/tests. */
+  getActiveTextQuad(layerId?: string): Point[] | null {
+    const data = this.getVectorText(layerId);
+    return data ? vectorTextQuad(data) : null;
+  }
+
+  /** Open the text editor for an existing vector text layer. */
+  editTextLayer(layerId?: string) {
+    const frame = this.getActiveFrame();
+    const id = layerId ?? frame.activeLayerId;
+    const layer = frame.layers.find((l) => l.id === id);
+    if (!layer || !this.isTextLayer(layer)) {
+      this.callbacks.onToast?.('Select a vector text layer to edit its text.', 'info');
       return;
     }
+    this.callbacks.onEditText?.(layer.id);
+  }
+
+  /**
+   * Create a new vector text layer above the active node, or update an existing
+   * vector text layer's content/style (keeping its move/rotate/scale transform).
+   * The string stays editable and sharp until the layer is explicitly rasterized.
+   */
+  commitText(opts: TextOptions, editLayerId?: string | null) {
+    if (!opts.text.trim()) return;
+    this.closePendingBeforeAction();
+    if (editLayerId) {
+      if (this.updateVectorTextLayer(editLayerId, opts)) this.callbacks.onToolChange?.('text');
+      return;
+    }
+    const data = this.vectorTextFromOptions(opts);
+    if (this.inLayerTimeline()) {
+      // Layer-keyframe timeline: a new text piece becomes its own editable layer row.
+      if (this.layerTracks.length >= MAX_LAYER_TRACKS) {
+        this.callbacks.onToast?.(`A layer timeline can hold up to ${MAX_LAYER_TRACKS} layers.`, 'info');
+        return;
+      }
+      const prev = this.snapshot();
+      const track: InternalLayerTrack = {
+        id: uid('trk'),
+        name: textLayerName(opts.text).slice(0, 44),
+        visible: true,
+        opacity: 1,
+        blendMode: 'source-over',
+        locked: false,
+        alphaLock: false,
+        clipping: false,
+        keyframes: [],
+      };
+      const col = clamp(this.activeColumn, 0, Math.max(0, this.layerFrameCount - 1));
+      if (col > 0) track.keyframes.push(this.makeTrackKeyframe(track, 0));
+      const kf = this.makeTrackKeyframe(track, col);
+      this.setVectorTextLayer(kf.layer, data);
+      track.keyframes.push(kf);
+      const activeIdx = this.layerTracks.findIndex((t) => t.id === this.activeTrackId);
+      this.layerTracks.splice(activeIdx >= 0 ? activeIdx + 1 : this.layerTracks.length, 0, track);
+      this.syncWholeTrack(track);
+      this.activeTrackId = track.id;
+      this.lastTextTap = null;
+      this.clearSelectionState();
+      this.ghostKey = '';
+      this.pushHistory('Add text', prev, 0);
+      this.callbacks.onToolChange?.('text');
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const active = frame.layers.find((l) => l.id === frame.activeLayerId) ?? null;
     const prev = this.snapshot();
-    const working = cloneCanvas(layer.canvas);
-    const ctx = working.getContext('2d')!;
-    renderTextBlock(ctx, {
-      ...opts,
-      strokeColor: opts.strokeColor ?? this.secondary,
-    });
-    layer.canvas = working;
+    const layer: InternalLayer = {
+      ...this.createBlankLayer(textLayerName(opts.text)),
+      kind: 'text',
+      vectorText: data,
+      canvas: this.renderVectorTextCanvas(data),
+    };
+    const tree = this.buildLayerTree(frame);
+    if (active && this.isFolder(active)) {
+      active.collapsed = false;
+      layer.parentId = active.id;
+      const end = this.subtreeEndIndex(frame, tree, active);
+      frame.layers.splice(end + 1, 0, layer);
+    } else if (active) {
+      layer.parentId = active.parentId ?? null;
+      const idx = frame.layers.indexOf(active);
+      frame.layers.splice(idx + 1, 0, layer);
+    } else {
+      frame.layers.push(layer);
+    }
+    frame.activeLayerId = layer.id;
+    this.lastTextTap = null;
+    this.clearSelectionState();
+    this.ghostKey = '';
     this.pushHistory('Add text', prev, 0);
+    this.callbacks.onToolChange?.('text');
+  }
+
+  /** Update a vector text layer from editor options while preserving its transform. */
+  updateVectorTextLayer(layerId: string, opts: TextOptions, label = 'Edit text'): boolean {
+    const frame = this.getActiveFrame();
+    const layer = frame.layers.find((l) => l.id === layerId);
+    if (!layer || !this.isTextLayer(layer)) return false;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This text layer is locked. Unlock it to edit.', 'info');
+      return false;
+    }
+    const old = layer.vectorText;
+    const merged: VectorTextData = {
+      ...old,
+      x: old.x,
+      y: old.y,
+      rotation: old.rotation,
+      scaleX: old.scaleX,
+      scaleY: old.scaleY,
+      text: opts.text,
+      fontFamily: opts.fontFamily,
+      fontSize: opts.fontSize,
+      bold: opts.bold,
+      italic: opts.italic,
+      color: opts.color,
+      align: opts.align,
+      outline: opts.outline,
+      strokeColor: opts.strokeColor ?? this.secondary,
+      strokeWidth: opts.strokeWidth,
+      vertical: opts.vertical,
+      letterSpacing: opts.letterSpacing,
+      lineSpacing: opts.lineSpacing,
+      background: opts.background ?? null,
+    };
+    const next = sanitizeVectorText(merged);
+    if (!next) return false;
+    this.closePendingBeforeAction();
+    const prev = this.snapshot();
+    this.setVectorTextLayer(layer, next);
+    this.ghostKey = '';
+    this.pushHistory(label, prev, 0);
+    return true;
+  }
+
+  /** Move, scale or rotate a vector text layer programmatically (used by tests/quick actions). */
+  transformVectorText(layerId: string, patch: Partial<Pick<VectorTextData, 'x' | 'y' | 'rotation' | 'scaleX' | 'scaleY'>>, label = 'Transform text'): boolean {
+    const frame = this.getActiveFrame();
+    const layer = frame.layers.find((l) => l.id === layerId);
+    if (!layer || !this.isTextLayer(layer)) return false;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This text layer is locked. Unlock it to transform.', 'info');
+      return false;
+    }
+    const next = sanitizeVectorText({ ...layer.vectorText, ...patch });
+    if (!next) return false;
+    const prev = this.snapshot();
+    this.setVectorTextLayer(layer, next);
+    this.ghostKey = '';
+    this.pushHistory(label, prev, 0);
+    return true;
+  }
+
+  /** Freeze a vector text layer into ordinary pixels; the source text is dropped permanently (undo restores it). */
+  rasterizeTextLayer(layerId?: string): boolean {
+    this.closePendingBeforeAction();
+    const frame = this.getActiveFrame();
+    const id = layerId ?? frame.activeLayerId;
+    const layer = frame.layers.find((l) => l.id === id);
+    if (!layer || !this.isTextLayer(layer)) {
+      this.callbacks.onToast?.('Select a vector text layer to rasterize.', 'info');
+      return false;
+    }
+    if (layer.locked) {
+      this.callbacks.onToast?.('This text layer is locked. Unlock it first.', 'info');
+      return false;
+    }
+    const prev = this.snapshot();
+    layer.kind = 'layer';
+    (layer as InternalLayer).vectorText = undefined;
+    this.ghostKey = '';
+    this.pushHistory('Rasterize text', prev, 0);
+    this.callbacks.onToast?.('Text rasterized to pixels. It can now be painted, filtered or perspective-transformed.', 'success');
+    return true;
+  }
+
+  /** Top-most visible vector text layer under a document point, if any. */
+  private textLayerAt(frame: InternalFrame, pt: Point): InternalLayer | null {
+    const rows = this.layerDisplayRows(frame);
+    for (const l of rows) {
+      if (!l.visible || !this.isTextLayer(l)) continue;
+      if (pointInVectorText(l.vectorText, pt)) return l;
+    }
+    return null;
+  }
+
+  /**
+   * Text tool pointer behavior: press an existing text piece to select and move
+   * it, drag its handles to scale/rotate, double-click/double-tap to edit the
+   * string and styling, or click empty canvas to create a new vector text piece.
+   */
+  private startTextPointer(e: PointerEvent, pt: Point) {
+    const frame = this.getActiveFrame();
+    const active = this.getActiveLayer(frame);
+    const now = performance.now();
+    // Handles of the currently selected text piece (kept outside glyph bounds for the rotate grip).
+    if (active && this.isTextLayer(active) && !active.locked) {
+      const hit = hitTestVectorTextHandle(active.vectorText, pt, this.view.scale || 1, e.pointerType);
+      if (hit) {
+        this.beginTextTransformGesture(e, pt, active, hit.mode, hit.handle);
+        return;
+      }
+    }
+    const hitLayer = this.textLayerAt(frame, pt);
+    if (hitLayer && this.isTextLayer(hitLayer)) {
+      const isDouble =
+        (e.pointerType === 'mouse' && e.detail >= 2) ||
+        !!(
+          this.lastTextTap &&
+          this.lastTextTap.layerId === hitLayer.id &&
+          now - this.lastTextTap.time < 380 &&
+          Math.hypot(e.clientX - this.lastTextTap.x, e.clientY - this.lastTextTap.y) < 12
+        );
+      if (hitLayer.id !== frame.activeLayerId) {
+        frame.activeLayerId = hitLayer.id;
+        this.ghostKey = '';
+        this.emitDoc();
+      }
+      if (isDouble) {
+        this.lastTextTap = null;
+        this.callbacks.onEditText?.(hitLayer.id);
+        this.requestRender();
+        return;
+      }
+      this.lastTextTap = { time: now, layerId: hitLayer.id, x: e.clientX, y: e.clientY };
+      if (hitLayer.locked) {
+        this.callbacks.onToast?.('This text layer is locked. Unlock it to move, scale or edit it.', 'info');
+        this.requestRender();
+        return;
+      }
+      this.beginTextTransformGesture(e, pt, hitLayer, 'move', -1);
+      return;
+    }
+    if (!active) {
+      this.toastFolderSelected();
+      return;
+    }
+    if (active.locked) {
+      this.callbacks.onToast?.('This layer is locked. Unlock it in the Layers panel to add text.', 'info');
+      return;
+    }
+    this.lastTextTap = null;
+    this.callbacks.onRequestText?.({ x: pt.x, y: pt.y });
+  }
+
+  private beginTextTransformGesture(
+    e: PointerEvent,
+    pt: Point,
+    layer: InternalLayer,
+    mode: 'move' | 'scale' | 'rotate',
+    handle: number,
+  ) {
+    if (!this.isTextLayer(layer)) return;
+    if (layer.locked) {
+      this.callbacks.onToast?.('This text layer is locked. Unlock it to transform it.', 'info');
+      return;
+    }
+    const frame = this.getActiveFrame();
+    const prev = this.snapshot();
+    const working = makeCanvas(this.width, this.height);
+    const data = cloneVectorText(layer.vectorText);
+    this.gesture = {
+      kind: 'text-transform',
+      pointerId: e.pointerId,
+      prev,
+      frame,
+      layer,
+      original: cloneVectorText(data),
+      originalCanvas: layer.canvas,
+      working,
+      startData: cloneVectorText(data),
+      mode,
+      handle,
+      start: { ...pt },
+      moved: false,
+    };
+    this.updateCursor();
+  }
+
+  private applyTextTransformInput(g: TextTransformGesture, pt: Point, shiftKey: boolean) {
+    const next = applyVectorTextDrag(g.startData, g.mode, g.handle, g.start, pt, shiftKey);
+    const a = g.startData;
+    const changed =
+      Math.abs(next.x - a.x) > 0.001 ||
+      Math.abs(next.y - a.y) > 0.001 ||
+      Math.abs(next.rotation - a.rotation) > 0.0005 ||
+      Math.abs(next.scaleX - a.scaleX) > 0.0005 ||
+      Math.abs(next.scaleY - a.scaleY) > 0.0005;
+    if (!changed) return;
+    g.moved = true;
+    g.layer.vectorText = next;
+    const ctx = g.working.getContext('2d')!;
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.width, this.height);
+    renderVectorText(ctx, next);
+    ctx.restore();
+    g.layer.canvas = g.working;
+    this.ghostKey = '';
+    this.requestRender();
+  }
+
+  private updateTextHoverCursor(e: PointerEvent) {
+    const canvas = this.viewCanvas;
+    if (!canvas) return;
+    const frame = this.getActiveFrame();
+    const active = this.getActiveLayer(frame);
+    const pt = this.clientToDoc(e.clientX, e.clientY);
+    if (active && this.isTextLayer(active)) {
+      const hit = hitTestVectorTextHandle(active.vectorText, pt, this.view.scale || 1, e.pointerType);
+      if (hit) {
+        if (hit.mode === 'rotate') canvas.style.cursor = 'grab';
+        else if (hit.handle < 4) canvas.style.cursor = hit.handle === 0 || hit.handle === 2 ? 'nwse-resize' : 'nesw-resize';
+        else canvas.style.cursor = hit.handle === 4 || hit.handle === 6 ? 'ns-resize' : 'ew-resize';
+        return;
+      }
+    }
+    const over = this.textLayerAt(frame, pt);
+    canvas.style.cursor = over ? 'move' : 'text';
   }
 
   /* ================================================================ */
@@ -7599,7 +8614,7 @@ export class StudioEngine {
   /** Compute a filtered copy of the active layer for on-canvas preview. */
   previewFilter(filter: FilterId, params: FilterParams): boolean {
     const layer = this.getActiveLayer();
-    if (!layer || layer.locked) {
+    if (!layer || layer.locked || this.isTextLayer(layer)) {
       this.filterPreview = null;
       this.requestRender();
       return false;
@@ -7636,7 +8651,7 @@ export class StudioEngine {
     const preview = this.filterPreview;
     if (!preview) return false;
     const layer = this.getActiveLayer();
-    if (!layer || layer.locked || layer.id !== preview.layerId || layer.canvas !== preview.source) {
+    if (!layer || layer.locked || this.isTextLayer(layer) || layer.id !== preview.layerId || layer.canvas !== preview.source) {
       this.cancelFilterPreview();
       return false;
     }
@@ -7685,7 +8700,7 @@ export class StudioEngine {
   }
 
   async loadDemo() {
-    this.busyStart('Painting the demo artworkâ€¦');
+    this.busyStart('Painting the demo artworkÃ¢â‚¬Â¦');
     try {
       const demo = await buildDemoArtwork();
       if (this.gesture) this.gesture = null;
@@ -7697,6 +8712,8 @@ export class StudioEngine {
       this.onion = { ...demo.onion };
       this.background = { mode: 'white', color: '#f7f3ea' };
       this.clearSelectionState();
+      this.transformSession = null;
+      this.lastTextTap = null;
       this.clipboard = null;
       this.resetSymmetryState();
       this.filterPreview = null;
@@ -7762,14 +8779,19 @@ export class StudioEngine {
     for (let i = 0; i < frame.layers.length; i++) {
       const l = frame.layers[i];
       if (l.id === frame.activeLayerId) activeIndex = i;
-      const extra = hierarchy
-        ? {
-            id: l.id,
-            kind: (this.isFolder(l) ? 'folder' : 'layer') as LayerKind,
-            parentId: l.parentId ?? null,
-            collapsed: this.isFolder(l) ? l.collapsed === true : false,
-          }
-        : {};
+      const textLayer = this.isTextLayer(l);
+      const kind: LayerKind = this.isFolder(l) ? 'folder' : textLayer ? 'text' : 'layer';
+      const extra: Partial<ProjectLayerData> = {
+        ...(hierarchy
+          ? {
+              id: l.id,
+              parentId: l.parentId ?? null,
+              collapsed: this.isFolder(l) ? l.collapsed === true : false,
+            }
+          : {}),
+        ...(hierarchy || kind !== 'layer' ? { kind } : {}),
+        ...(textLayer ? { text: cloneVectorText(l.vectorText) } : {}),
+      };
       if (this.isFolder(l)) {
         layers.push({
           name: l.name,
@@ -7809,8 +8831,12 @@ export class StudioEngine {
     for (const dl of raw) {
       if (!dl || typeof dl !== 'object') continue;
       const folder = dl.kind === 'folder';
+      const vector = !folder && dl.kind === 'text' ? sanitizeVectorText(dl.text) : null;
       const canvas = folder ? makeCanvas(1, 1) : makeCanvas(w, h);
-      if (!folder && dl.png) {
+      if (vector) {
+        // Vector text is the source of truth: regenerate crisp pixels in the current fonts.
+        renderVectorText(canvas.getContext('2d')!, vector);
+      } else if (!folder && dl.png) {
         const blob = await dataUrlToBlob(dl.png);
         const img = await decodeBlob(blob);
         canvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
@@ -7832,9 +8858,10 @@ export class StudioEngine {
         alphaLock: !!dl.alphaLock,
         clipping: !!dl.clipping,
         canvas,
-        kind: folder ? 'folder' : 'layer',
+        kind: folder ? 'folder' : vector ? 'text' : 'layer',
         parentId: null,
         collapsed: folder ? dl.collapsed === true : false,
+        ...(vector ? { vectorText: vector } : {}),
       });
     }
     if (layers.length) {
@@ -7881,7 +8908,11 @@ export class StudioEngine {
       const keyframes: ProjectTrackKeyframeData[] = [];
       for (const k of t.keyframes.slice().sort((a, b) => a.frame - b.frame)) {
         const blob = await canvasToBlob(k.layer.canvas, 'image/png');
-        keyframes.push({ frame: k.frame, png: await blobToDataUrl(blob) });
+        keyframes.push({
+          frame: k.frame,
+          png: await blobToDataUrl(blob),
+          ...(this.isTextLayer(k.layer) ? { kind: 'text' as const, text: cloneVectorText(k.layer.vectorText) } : {}),
+        });
         tick();
       }
       tracks.push({
@@ -7970,7 +9001,7 @@ export class StudioEngine {
   }
 
   async saveProject(): Promise<Blob> {
-    this.busyStart('Packing projectâ€¦');
+    this.busyStart('Packing projectÃ¢â‚¬Â¦');
     try {
       const manifest = await this.serializeProject((done, total) => this.busyProgress(done / total));
       return new Blob([JSON.stringify(manifest)], { type: 'application/json' });
@@ -7992,7 +9023,7 @@ export class StudioEngine {
 
   /** Decode and load a project manifest (v2, or legacy v1) into the studio. Throws on corrupt data. */
   async loadProjectData(input: unknown): Promise<void> {
-    this.busyStart('Opening artworkâ€¦');
+    this.busyStart('Opening artworkÃ¢â‚¬Â¦');
     try {
       const anyData = input as (ProjectFileData | LegacyProjectFileData | null) & Record<string, unknown>;
       if (!anyData || anyData.format !== 'the-free-2d-app' || (anyData.version !== 2 && anyData.version !== 1)) {
@@ -8085,16 +9116,22 @@ export class StudioEngine {
           const kfs = Array.isArray(td.keyframes) ? td.keyframes.slice(0, MAX_TRACK_KEYFRAMES) : [];
           const usedFrames = new Set<number>();
           for (const kd of kfs) {
-            if (!kd || typeof kd.png !== 'string' || !kd.png) throw new Error('Invalid keyframe data');
+            if (!kd || typeof kd !== 'object') throw new Error('Invalid keyframe data');
+            const vector = kd.kind === 'text' ? sanitizeVectorText(kd.text) : null;
+            if (!vector && (typeof kd.png !== 'string' || !kd.png)) throw new Error('Invalid keyframe data');
             let frame = Math.round(Number(kd.frame));
             if (!Number.isFinite(frame)) frame = 0;
             frame = clamp(frame, 0, MAX_LAYER_FRAMES - 1);
             if (usedFrames.has(frame)) continue;
-            const blob = await dataUrlToBlob(kd.png);
-            const img = await decodeBlob(blob);
             const canvas = makeCanvas(w, h);
-            canvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
-            if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+            if (vector) {
+              renderVectorText(canvas.getContext('2d')!, vector);
+            } else {
+              const blob = await dataUrlToBlob(kd.png);
+              const img = await decodeBlob(blob);
+              canvas.getContext('2d')!.drawImage(img, 0, 0, w, h);
+              if ('close' in img && typeof (img as ImageBitmap).close === 'function') (img as ImageBitmap).close();
+            }
             usedFrames.add(frame);
             const layer: InternalLayer = {
               id: trackId,
@@ -8106,6 +9143,8 @@ export class StudioEngine {
               alphaLock: track.alphaLock,
               clipping: track.clipping,
               canvas,
+              kind: vector ? 'text' : 'layer',
+              ...(vector ? { vectorText: vector } : {}),
             };
             track.keyframes.push({ id: uid('kf'), frame, layer });
             decodedFrameCount = Math.max(decodedFrameCount, frame + 1);
@@ -8181,6 +9220,8 @@ export class StudioEngine {
           : '';
       this.mode = mode;
       this.clearSelectionState();
+      this.transformSession = null;
+      this.lastTextTap = null;
       this.clipboard = null;
       this.resetSymmetryState();
       this.filterPreview = null;
@@ -8220,7 +9261,7 @@ export class StudioEngine {
         throw new Error('Not a valid project file');
       }
       await this.loadProjectData(data);
-      this.callbacks.onToast?.(`Opened â€œ${this.title}â€.`, 'success');
+      this.callbacks.onToast?.(`Opened Ã¢â‚¬Å“${this.title}Ã¢â‚¬Â.`, 'success');
     } catch (err) {
       console.error(err);
       this.callbacks.onToast?.(
@@ -8308,7 +9349,7 @@ export class StudioEngine {
     }
     const fps = clamp(this.fps, 1, 30);
     const { width, height } = evenSize(Math.min(this.width, 2560), Math.min(this.height, 2560));
-    this.busyStart('Preparing animationâ€¦');
+    this.busyStart('Preparing animationÃ¢â‚¬Â¦');
     try {
       const result = await exportVideo({
         width,
@@ -8349,7 +9390,7 @@ export class StudioEngine {
     }
     const { width, height } = fitSize(this.width, this.height, 720);
     const delay = Math.round(1000 / clamp(this.fps, 1, 30));
-    this.busyStart('Encoding GIFâ€¦');
+    this.busyStart('Encoding GIFÃ¢â‚¬Â¦');
     try {
       const blob = await exportGif({
         width,
@@ -8445,7 +9486,7 @@ export class StudioEngine {
   async exportTimelapseVideo() {
     const count = this.timelapse.frames.length;
     if (count < 2) {
-      this.callbacks.onToast?.('Make a few strokes first â€” the timelapse needs at least two captures.', 'info');
+      this.callbacks.onToast?.('Make a few strokes first Ã¢â‚¬â€ the timelapse needs at least two captures.', 'info');
       return;
     }
     const base = fitSize(this.width, this.height, TL_MAX_SIDE);
@@ -8453,7 +9494,7 @@ export class StudioEngine {
     const hold = 2; // two 20fps output frames per capture = 10 captures per second
     const fps = TL_FPS * hold;
     const render = this.makeSequentialTimelapseRenderer(width, height);
-    this.busyStart('Preparing timelapseâ€¦');
+    this.busyStart('Preparing timelapseÃ¢â‚¬Â¦');
     try {
       const result = await exportVideo({
         width,
@@ -8485,12 +9526,12 @@ export class StudioEngine {
   async exportTimelapseGif() {
     const count = this.timelapse.frames.length;
     if (count < 2) {
-      this.callbacks.onToast?.('Make a few strokes first â€” the timelapse needs at least two captures.', 'info');
+      this.callbacks.onToast?.('Make a few strokes first Ã¢â‚¬â€ the timelapse needs at least two captures.', 'info');
       return;
     }
     const { width, height } = fitSize(this.width, this.height, 640);
     const render = this.makeSequentialTimelapseRenderer(width, height);
-    this.busyStart('Encoding timelapse GIFâ€¦');
+    this.busyStart('Encoding timelapse GIFÃ¢â‚¬Â¦');
     try {
       const blob = await exportGif({
         width,

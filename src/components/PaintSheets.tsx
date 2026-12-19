@@ -31,6 +31,7 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
+  Type,
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
@@ -1221,6 +1222,7 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
   const active = layers.find((l) => l.id === doc.activeLayerId) ?? layers[0];
   const activeIndexTop = layers.findIndex((l) => l.id === active?.id);
   const activeIsFolder = active?.kind === 'folder';
+  const activeIsText = active?.kind === 'text';
   const inLayerTracks = doc.timelineStyle === 'layers' && doc.workspace === 'animate' && doc.layerTracks.length > 0;
   const layerCount = layers.filter((l) => l.kind !== 'folder').length;
   const folderCount = layers.length - layerCount;
@@ -1245,7 +1247,7 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
       <SheetHead title="Layer" onClose={onClose} sub={subtitle} />
       <div className="pst-layers-body">
         <aside className="pst-layer-preview">
-          <div className={`pst-layer-preview-frame pst-paper-checker ${activeIsFolder ? 'is-folder' : ''}`}>
+          <div className={`pst-layer-preview-frame pst-paper-checker ${activeIsFolder ? 'is-folder' : `${activeIsText ? 'is-text' : ''}`}`}>
             {active ? (
               activeIsFolder ? (
                 <span className="pst-layer-preview-folder" aria-hidden="true">
@@ -1260,9 +1262,11 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
           <small>
             {activeIsFolder
               ? `Folder - ${active?.descendantCount ?? 0} ${(active?.descendantCount ?? 0) === 1 ? 'item' : 'items'}`
-              : activeIndexTop >= 0
-                ? `Layer ${activeIndexTop + 1} from top`
-                : ''}
+              : activeIsText
+                ? 'Vector text - editable until rasterized'
+                : activeIndexTop >= 0
+                  ? `Layer ${activeIndexTop + 1} from top`
+                  : ''}
           </small>
           <div className="pst-layer-preview-meta">
             <span>{active ? `${Math.round(active.opacity * 100)}%` : ''}</span>
@@ -1280,6 +1284,7 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
           {layers.map((layer, i) => {
             const isActive = layer.id === active?.id;
             const isFolder = layer.kind === 'folder';
+            const isText = layer.kind === 'text';
             const blendLabel = BLEND_MODES.find((b) => b.id === layer.blendMode)?.label ?? layer.blendMode;
             const dropActive = !!drag && drag.valid && drag.targetId === layer.id && drag.sourceId !== layer.id;
             const dropClass = dropActive ? `is-drop-${drag.position}` : '';
@@ -1291,8 +1296,9 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
                 aria-selected={isActive}
                 data-layer-id={layer.id}
                 data-folder={isFolder ? '1' : '0'}
+                data-kind={layer.kind}
                 style={{ '--layer-depth': Math.min(layer.depth, 6) } as CSSProperties}
-                className={`pst-layer-card ${isActive ? 'is-active' : ''} ${layer.visible ? '' : 'is-hidden'} ${isFolder ? 'is-folder' : ''} ${dragClass} ${dropClass}`}
+                className={`pst-layer-card ${isActive ? 'is-active' : ''} ${layer.visible ? '' : 'is-hidden'} ${isFolder ? 'is-folder' : ''} ${isText ? 'is-text' : ''} ${dragClass} ${dropClass}`}
                 onPointerDown={(e) => onRowPointerDown(e, layer)}
                 onClick={(e) => {
                   if (performance.now() < suppressClickUntilRef.current) {
@@ -1324,6 +1330,11 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
                   </button>
                   <span className="pst-layer-index">{layers.length - i}</span>
                   <span className="pst-layer-badges">
+                    {isText && (
+                      <span className="pst-layer-text-badge" title="Vector text layer - editable until rasterized">
+                        T
+                      </span>
+                    )}
                     {layer.clipping && (
                       <span title="Clipped to layer below">
                         <Layers size={11} />
@@ -1385,7 +1396,9 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
                     <small>
                       {isFolder
                         ? `${layer.descendantCount} ${layer.descendantCount === 1 ? 'item' : 'items'} - ${blendLabel}`
-                        : blendLabel}
+                        : isText
+                          ? `Vector text - ${blendLabel}`
+                          : blendLabel}
                     </small>
                   </div>
                   <button
@@ -1406,9 +1419,29 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
       </div>
 
       <div className="pst-layer-actions" role="toolbar" aria-label="Layer actions">
-        <LayerAction label="Filters and adjustments" onClick={() => onOpen('filters')} disabled={!active || activeIsFolder}>
+        <LayerAction label="Filters and adjustments" onClick={() => onOpen('filters')} disabled={!active || activeIsFolder || activeIsText}>
           <Sparkles size={16} />
         </LayerAction>
+        {activeIsText && active && (
+          <LayerAction
+            label="Edit text"
+            onClick={() => {
+              const id = active.id;
+              onClose();
+              engine.editTextLayer(id);
+            }}
+          >
+            <Type size={16} />
+          </LayerAction>
+        )}
+        {activeIsText && active && (
+          <LayerAction
+            label="Rasterize text"
+            onClick={() => engine.rasterizeTextLayer(active.id)}
+          >
+            <ImageIcon size={16} />
+          </LayerAction>
+        )}
         <LayerAction label="Add layer" onClick={() => engine.addLayer()}>
           <Plus size={17} />
         </LayerAction>
@@ -1440,8 +1473,8 @@ function LayerSheet({ onClose, onOpen }: { onClose: () => void; onOpen: (id: Exc
         </LayerAction>
         <LayerAction
           label={active?.alphaLock ? 'Disable alpha lock' : 'Enable alpha lock'}
-          active={!activeIsFolder && !!active?.alphaLock}
-          disabled={!active || activeIsFolder}
+          active={!activeIsFolder && !activeIsText && !!active?.alphaLock}
+          disabled={!active || activeIsFolder || activeIsText}
           onClick={() => active && engine.applyLayerMeta(active.id, { alphaLock: !active.alphaLock }, active.alphaLock ? 'Disable alpha lock' : 'Enable alpha lock')}
         >
           <span className="pst-alpha-glyph">A</span>
@@ -1792,7 +1825,8 @@ function FilterSheet({ onClose }: { onClose: () => void }) {
   const current = values[filter];
   const active = doc?.layers.find((l) => l.id === doc.activeLayerId) ?? doc?.layers[0] ?? null;
   const folderActive = active?.kind === 'folder';
-  const locked = !!active?.locked || folderActive;
+  const textActive = active?.kind === 'text';
+  const locked = !!active?.locked || folderActive || textActive;
 
   // Live on-canvas preview of the current filter for the active layer.
   useEffect(() => {
@@ -1858,7 +1892,9 @@ function FilterSheet({ onClose }: { onClose: () => void }) {
           <p className="pst-filter-lock">
             {folderActive
               ? 'Folders cannot be filtered directly. Select a layer inside the folder to preview and apply filters.'
-              : 'This layer is locked. Unlock it in the Layer sheet to preview and apply filters.'}
+              : textActive
+                ? 'This is a vector text layer. Rasterize it in the Layer panel before applying filters.'
+                : 'This layer is locked. Unlock it in the Layer sheet to preview and apply filters.'}
           </p>
         )}
         {def.controls.map((c) => (

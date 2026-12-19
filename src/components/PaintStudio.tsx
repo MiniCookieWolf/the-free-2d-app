@@ -10,6 +10,7 @@ import { PaintSheetHost, type SheetId } from './PaintSheets';
 import { PaintSliders } from './PaintSliders';
 import { PaintTopBar } from './PaintTopBar';
 import { ReferenceWindow, type ReferenceItem } from './ReferenceWindow';
+import { SelectionBar } from './SelectionBar';
 import { TOOLS } from './ToolRail';
 
 /** Landscape tablets and desktop windows get the persistent labelled tool rail. */
@@ -254,6 +255,7 @@ export function PaintStudio({ onBack, onImportImage }: { onBack: () => void; onI
         <div className="pst-center">
           <div className="pst-stage">
             <CanvasStage />
+            <SelectionBar />
             {referenceOpen && activeReference && (
               <ReferenceWindow
                 imageUrl={activeReference.url}

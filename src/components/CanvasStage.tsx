@@ -138,9 +138,10 @@ export function CanvasStage() {
     const ring = ringRef.current;
     const container = containerRef.current;
     if (!ring || !container) return;
-    // Touch never shows the hover ring; a lifted stylus (no contact pressure or
-    // buttons) hides it instead of leaving a ring stuck where the pen left.
-    if (!showRing || e.pointerType === 'touch' || (e.pointerType === 'pen' && e.buttons === 0 && e.pressure === 0)) {
+    // Touch never shows the hover ring. A stylus that reports hover (pointermove
+    // with no buttons/pressure while in range) keeps the brush-size ring visible
+    // at the hover position, just like a mouse.
+    if (!showRing || e.pointerType === 'touch') {
       ring.style.opacity = '0';
       return;
     }
@@ -156,10 +157,6 @@ export function CanvasStage() {
     hideRing();
   };
 
-  const onStylusRelease = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.pointerType === 'pen') hideRing();
-  };
-
   return (
     <div className="stage-wrap">
       <div
@@ -167,9 +164,6 @@ export function CanvasStage() {
         ref={containerRef}
         onPointerMove={onPointerMove}
         onPointerLeave={onPointerLeave}
-        onPointerUp={onStylusRelease}
-        onPointerCancel={onStylusRelease}
-        onLostPointerCapture={onStylusRelease}
         data-tool={activeTool}
         data-ring={showRing ? '1' : '0'}
       >
@@ -234,39 +228,25 @@ export function CanvasStage() {
         </div>
 
         {holdPick &&
+          holdPick.phase === 'picked' &&
           createPortal(
             <div
               key={holdPick.key}
-              className={`pst-hold-pick is-${holdPick.phase}`}
-              style={{ left: holdPick.clientX, top: holdPick.clientY, '--hold-ms': `${holdPick.durationMs}ms` } as CSSProperties}
+              className="pst-hold-pick is-picked"
+              style={{ left: holdPick.clientX, top: holdPick.clientY } as CSSProperties}
               role="status"
               aria-live="polite"
-              aria-label={holdPick.phase === 'charging' ? 'Hold to pick color' : 'Picked color'}
-              data-hold-phase={holdPick.phase}
+              aria-label="Picked color"
+              data-hold-phase="picked"
               data-hold-ms={holdPick.durationMs}
             >
-              {holdPick.phase === 'charging' ? (
-                <>
-                  <svg className="pst-hold-pick-ring" viewBox="0 0 48 48" aria-hidden="true">
-                    <circle className="pst-hold-pick-ring-bg" cx="24" cy="24" r="21" />
-                    <circle className="pst-hold-pick-ring-fill" cx="24" cy="24" r="21" pathLength={100} />
-                  </svg>
-                  <span className="pst-hold-pick-core">
-                    <Pipette size={18} strokeWidth={2.2} />
-                  </span>
-                  <span className="pst-hold-pick-label">Hold to pick</span>
-                </>
-              ) : (
-                <>
-                  <span
-                    className="pst-hold-pick-core is-picked"
-                    style={{ background: colorToCss(holdPick.color ?? { r: 0, g: 0, b: 0, a: 1 }, 1) }}
-                  >
-                    <Pipette size={18} strokeWidth={2.2} />
-                  </span>
-                  <span className="pst-hold-pick-label">Picked</span>
-                </>
-              )}
+              <span
+                className="pst-hold-pick-core is-picked"
+                style={{ background: colorToCss(holdPick.color ?? { r: 0, g: 0, b: 0, a: 1 }, 1) }}
+              >
+                <Pipette size={18} strokeWidth={2.2} />
+              </span>
+              <span className="pst-hold-pick-label">Picked</span>
             </div>,
             document.body,
           )}
