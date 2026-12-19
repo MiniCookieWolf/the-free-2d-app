@@ -1,18 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
 import { engine } from './bridge';
-import { BottomDock } from './components/BottomDock';
-import { CanvasStage } from './components/CanvasStage';
-import { ColorPanel } from './components/ColorPanel';
 import { Gallery } from './components/Gallery';
-import { LayersPanel } from './components/LayersPanel';
 import { NewArtworkModal } from './components/NewArtworkModal';
 import { AboutModal, BusyOverlay, ShortcutsModal, Toasts } from './components/Overlays';
+import { PaintStudio } from './components/PaintStudio';
 import { TextModal } from './components/TextModal';
 import { TimelapseModal } from './components/TimelapseModal';
-import { ToolPanel } from './components/ToolPanel';
-import { ToolRail, TOOLS } from './components/ToolRail';
-import { TopBar } from './components/TopBar';
+import { TOOLS } from './components/ToolRail';
 import { TouchSettingsModal } from './components/TouchSettingsModal';
 import { UpdatesModal } from './components/UpdatesModal';
 import type { ToolId } from './engine/StudioEngine';
@@ -55,13 +49,11 @@ export default function App() {
   const ready = useStudio((s) => s.ready);
   const screen = useStudio((s) => s.screen);
   const mode = useStudio((s) => s.mode);
-  const panels = useStudio((s) => s.panels);
   const activeTool = useStudio((s) => s.activeTool);
   const brush = useStudio((s) => s.brush);
   const eraser = useStudio((s) => s.eraser);
   const smudge = useStudio((s) => s.smudge);
   const touchSettings = useStudio((s) => s.touchSettings);
-  const togglePanel = useStudio((s) => s.togglePanel);
   const bucket = useStudio((s) => s.bucket);
   const gradient = useStudio((s) => s.gradient);
   const shape = useStudio((s) => s.shape);
@@ -96,28 +88,11 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [mode]);
 
-  /* Compact screens: side panels become overlay drawers and start closed. */
-  useEffect(() => {
-    const mq = window.matchMedia('(max-width: 1100px)');
-    if (mq.matches) useStudio.setState({ panels: { left: false, right: false } });
-    const onChange = (ev: MediaQueryListEvent) => {
-      useStudio.setState({ panels: ev.matches ? { left: false, right: false } : { left: true, right: true } });
-    };
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-
   /* Landscape phones / very short viewports start with the timeline minimised. */
   useEffect(() => {
     if (window.matchMedia('(max-height: 520px) and (max-width: 1100px)').matches) {
       useStudio.setState({ timelineCollapsed: true });
     }
-  }, []);
-
-  const closeMobileDrawers = useCallback(() => {
-    const st = useStudio.getState();
-    if (st.panels.left) st.togglePanel('left');
-    if (st.panels.right) st.togglePanel('right');
   }, []);
 
   /* Canvas gestures and shortcuts */
@@ -347,7 +322,7 @@ export default function App() {
   /* ------------------------------------------------------------------ */
   return (
     <div
-      className={`app-shell studio-shell ${dragging ? 'is-dragging-file' : ''}`}
+      className={`app-shell studio-shell pst-studio ${dragging ? 'is-dragging-file' : ''}`}
       onDragEnter={(e) => {
         if (!e.dataTransfer.types.includes('Files')) return;
         dragDepth.current++;
@@ -374,51 +349,7 @@ export default function App() {
         else useStudio.getState().pushToast('Drop an image file (PNG, JPEG, WebP or GIF) to add it as a new layer.', 'info');
       }}
     >
-      <TopBar onBack={handleBack} onImportImage={openImagePicker} />
-
-      <div className={`workspace ${panels.left ? '' : 'no-left'} ${panels.right ? '' : 'no-right'}`}>
-        {panels.left || panels.right ? (
-          <button type="button" className="panel-backdrop" aria-label="Close panels" tabIndex={-1} onClick={closeMobileDrawers} />
-        ) : null}
-        {panels.left && (
-          <>
-            <ToolRail />
-            <ToolPanel />
-          </>
-        )}
-        <main className="center-col">
-          <CanvasStage />
-          <BottomDock />
-        </main>
-        {panels.right && (
-          <aside className="right-panel">
-            <ColorPanel />
-            <LayersPanel />
-          </aside>
-        )}
-        {panels.left && (
-          <button
-            type="button"
-            className="drawer-close drawer-close-left"
-            aria-label="Close tools panel"
-            title="Close tools panel"
-            onClick={() => togglePanel('left')}
-          >
-            <X size={18} />
-          </button>
-        )}
-        {panels.right && (
-          <button
-            type="button"
-            className="drawer-close drawer-close-right"
-            aria-label="Close color and layers panel"
-            title="Close color and layers panel"
-            onClick={() => togglePanel('right')}
-          >
-            <X size={18} />
-          </button>
-        )}
-      </div>
+      <PaintStudio onBack={handleBack} onImportImage={openImagePicker} />
 
       {(!doc || !ready) && (
         <div className="boot-overlay">

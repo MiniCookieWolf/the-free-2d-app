@@ -52,6 +52,59 @@ export type ToolId =
 
 export type TipType = 'round' | 'soft' | 'flat' | 'texture' | 'neon';
 
+export type ColorMixingMode = 'regular' | 'perceptual' | 'pigment';
+
+/**
+ * Wet paint-mixing brush controls.
+ *
+ * The brush carries a reservoir of paint. Each dab picks up colour from the
+ * artwork, blends it into the reservoir and deposits the mixed paint, so a
+ * stroke can carry one colour into another and blend wet edges like real paint.
+ */
+export interface MixerSettings {
+  enabled: boolean;
+  /** How strongly the brush picks up colour from the canvas (0–100). */
+  wet: number;
+  /** How much paint is loaded at the start of a stroke (0–100, 0 = clean brush). */
+  load: number;
+  /** How thoroughly picked-up colour blends into the carried paint (0–100). */
+  mix: number;
+  /** Colour mixing model used by pickup and deposit. */
+  colorMixing: ColorMixingMode;
+  /** Perceptual blend amount for the perceptual model (0–100). */
+  perceptual: number;
+  /** How long carried paint lasts while travelling (0–100). */
+  paintLife: number;
+  /** Local per-pixel color exchange for bristle-like streaks (0–100). */
+  diffusion: number;
+  /** Extra hue-arc vividness for pigment blends (0–100). */
+  hueBlend: number;
+  /** Reload the brush colour at the start of each stroke. */
+  autoLoad: boolean;
+  /** Discard the carried paint when a stroke ends. */
+  autoClean: boolean;
+  /** Sample the merged artwork rather than only the active layer. */
+  sampleAllLayers: boolean;
+  /** Wet-mix the deposit with paint already on the layer instead of a plain over. */
+  mixWithCanvas: boolean;
+}
+
+export const DEFAULT_MIXER_SETTINGS: MixerSettings = {
+  enabled: false,
+  wet: 60,
+  load: 75,
+  mix: 65,
+  colorMixing: 'pigment',
+  perceptual: 70,
+  paintLife: 65,
+  diffusion: 35,
+  hueBlend: 25,
+  autoLoad: true,
+  autoClean: true,
+  sampleAllLayers: false,
+  mixWithCanvas: true,
+};
+
 export interface BrushSettings {
   presetId: string;
   tip: TipType;
@@ -69,6 +122,8 @@ export interface BrushSettings {
   pressureOpacity: boolean;
   blend: BlendMode;
   glow: number;
+  /** Optional wet paint-mixing reservoir. Omitted or disabled = ordinary brush. */
+  mixer?: MixerSettings;
 }
 
 export interface EraserSettings {

@@ -1,0 +1,1238 @@
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronUp,
+  Clapperboard,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  Film,
+  Image as ImageIcon,
+  Info,
+  Keyboard,
+  Layers,
+  Lock,
+  LockOpen,
+  Merge,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Smartphone,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { engine } from '../bridge';
+import { BRUSH_PRESETS } from '../engine/brushes';
+import { mixColorRgb, resolveMixer } from '../engine/colorMix';
+import {
+  BLEND_MODES,
+  clamp,
+  colorToCss,
+  hexToRgb,
+  hsvToRgb,
+  rgbToHex,
+  rgbToHsv,
+  type BlendMode,
+  type ColorMixingMode,
+  type MixerSettings,
+} from '../engine/types';
+import { saveCurrentToGallery } from '../galleryService';
+import { usePwa } from '../pwa';
+import { useStudio } from '../store';
+import { APP_VERSION } from '../version';
+import { BrushPreview, ModeSwitch, RangeField, TitleField } from './PaintBits';
+import { TOOLS } from './ToolRail';
+
+export type SheetId = null | 'tools' | 'brush' | 'color' | 'layers' | 'menu' | 'export';
+
+const SHEET_TITLES: Record<Exclude<SheetId, null>, string> = {
+  tools: 'Tools',
+  brush: 'Brush',
+  color: 'Color',
+  layers: 'Layer',
+  menu: 'Menu',
+  export: 'Export',
+};
+
+function SheetHead({ title, onClose, sub }: { title: string; onClose: () => void; sub?: string }) {
+  return (
+    <header className="pst-sheet-head">
+      <div className="pst-sheet-title">
+        <h2>{title}</h2>
+        {sub && <small>{sub}</small>}
+      </div>
+      <button type="button" className="pst-sheet-close" onClick={onClose} aria-label="Close panel" title="Close">
+        <X size={17} />
+      </button>
+    </header>
+  );
+}
+
+function SwitchRow({
+  label,
+  hint,
+  checked,
+  onChange,
+  disabled,
+}: {
+  label: string;
+  hint?: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      className={`pst-switch-row ${checked ? 'is-on' : ''}`}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      title={hint}
+    >
+      <span className="pst-switch-copy">
+        <span>{label}</span>
+        {hint && <small>{hint}</small>}
+      </span>
+      <span className={`pst-switch ${checked ? 'is-on' : ''}`} aria-hidden="true">
+        <span />
+      </span>
+    </button>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Tools sheet                                                        */
+/* ------------------------------------------------------------------ */
+
+const TOOL_SHORT_LABELS: Record<string, string> = {
+  brush: 'Brush',
+  eraser: 'Eraser',
+  smudge: 'Smudge',
+  bucket: 'Fill',
+  gradient: 'Gradient',
+  shape: 'Shape',
+  text: 'Text',
+  eyedropper: 'Eyedropper',
+  select: 'Select',
+  hand: 'Pan',
+  zoom: 'Zoom',
+};
+
+function ToolSheet({ onClose }: { onClose: () => void }) {
+  const activeTool = useStudio((s) => s.activeTool);
+  const setActiveTool = useStudio((s) => s.setActiveTool);
+  const symmetry = useStudio((s) => s.symmetry);
+  const setSymmetry = useStudio((s) => s.setSymmetry);
+  return (
+    <>
+      <SheetHead title="Tools" onClose={onClose} />
+      <div className="pst-tool-grid" role="listbox" aria-label="Drawing tools">
+        {TOOLS.map((t) => {
+          const Icon = t.icon;
+          const active = activeTool === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="option"
+              aria-selected={active}
+              className={`pst-tool-tile ${active ? 'is-active' : ''}`}
+              onClick={() => {
+                setActiveTool(t.id);
+                onClose();
+              }}
+              title={t.key && t.key !== '?"' ? `${t.label} (${t.key})` : t.label}
+            >
+              <span className="pst-tool-tile-icon">
+                <Icon size={22} strokeWidth={1.8} />
+              </span>
+              <span>{TOOL_SHORT_LABELS[t.id] ?? t.label}</span>
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={symmetry}
+        className={`pst-sheet-toggle-strip ${symmetry ? 'is-on' : ''}`}
+        onClick={() => setSymmetry(!symmetry)}
+        title="Mirror strokes across the vertical centre line"
+      >
+        <span className="pst-switch-copy">
+          <span>Mirror X symmetry</span>
+          <small>Reflect strokes across the centre line</small>
+        </span>
+        <span className={`pst-switch ${symmetry ? 'is-on' : ''}`} aria-hidden="true">
+          <span />
+        </span>
+      </button>
+      <p className="pst-sheet-hint">Brush, eraser and smudge sizes are on the bottom sliders. Tap a tool to switch to it.</p>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Brush sheet                                                        */
+/* ------------------------------------------------------------------ */
+
+const BRUSH_FILTERS = ['All', 'Inking', 'Sketch', 'Paint', 'Mix'] as const;
+type BrushFilter = (typeof BRUSH_FILTERS)[number];
+
+const MIX_MODES: { id: ColorMixingMode; label: string; hint: string }[] = [
+  { id: 'regular', label: 'Regular', hint: 'Direct digital blend - smooth, even colour mixing.' },
+  { id: 'perceptual', label: 'Perceptual', hint: 'OKLab blend with balanced lightness for glazing and luminous gradients.' },
+  { id: 'pigment', label: 'Pigment', hint: 'Subtractive OKLCh blend that carries hue and deepens dense mixes like real paint.' },
+];
+
+function BrushSheet({ onClose }: { onClose: () => void }) {
+  const brush = useStudio((s) => s.brush);
+  const primary = useStudio((s) => s.primary);
+  const setBrush = useStudio((s) => s.setBrush);
+  const selectPreset = useStudio((s) => s.selectPreset);
+  const [filter, setFilter] = useState<BrushFilter>('All');
+  const [query, setQuery] = useState('');
+
+  const activePreset = BRUSH_PRESETS.find((p) => p.id === brush.presetId) ?? BRUSH_PRESETS[0];
+  const mixerOn = !!brush.mixer?.enabled;
+  const mix = resolveMixer(brush.mixer);
+  const pct = (v: number) => Math.round(v * 100);
+
+  const updateMixer = (patch: Partial<MixerSettings>) => {
+    setBrush({ mixer: { ...mix, enabled: mixerOn, ...patch } });
+  };
+  const toggleMixer = () => setBrush({ mixer: { ...mix, enabled: !mixerOn } });
+
+  const q = query.trim().toLowerCase();
+  const presets = BRUSH_PRESETS.filter((p) => {
+    const inFilter = filter === 'All' || p.group === filter;
+    const inQuery = !q || `${p.name} ${p.tagline} ${p.group}`.toLowerCase().includes(q);
+    return inFilter && inQuery;
+  });
+  const activeMixHint = MIX_MODES.find((m) => m.id === mix.colorMixing)?.hint ?? '';
+
+  return (
+    <>
+      <SheetHead title={`Brush (${BRUSH_PRESETS.length})`} onClose={onClose} sub={`${BRUSH_PRESETS.filter((p) => p.settings.mixer?.enabled).length} paint-mixing presets`} />
+
+      <div className="pst-brush-hero">
+        <div className="pst-preview-paper pst-paper-checker">
+          <BrushPreview settings={brush} color={primary} />
+        </div>
+        <div className="pst-brush-hero-info">
+          <strong>{activePreset.name}</strong>
+          <small>{activePreset.tagline}</small>
+          <div className="pst-brush-hero-meta">
+            <span>{Math.round(brush.size)} px</span>
+            <span>{Math.round(brush.opacity * 100)}% opacity</span>
+            {activePreset.group !== 'Mix' && <span>{activePreset.group}</span>}
+            {mixerOn && <em>Paint mixing</em>}
+          </div>
+        </div>
+      </div>
+
+      <div className="pst-brush-browse">
+        <div className="pst-tabs-scroll" role="tablist" aria-label="Brush groups">
+          {BRUSH_FILTERS.map((f) => (
+            <button
+              key={f}
+              type="button"
+              role="tab"
+              aria-selected={filter === f}
+              className={`pst-tab ${filter === f ? 'is-active' : ''}`}
+              onClick={() => setFilter(f)}
+            >
+              {f}
+            </button>
+          ))}
+        </div>
+        <label className="pst-search">
+          <Search size={14} />
+          <input
+            type="search"
+            placeholder="Search brushes"
+            aria-label="Search brushes"
+            value={query}
+            spellCheck={false}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+      </div>
+
+      <div className="pst-preset-list" aria-label="Brush presets">
+        {presets.map((p) => {
+          const active = p.id === brush.presetId;
+          return (
+            <button
+              key={p.id}
+              type="button"
+              aria-pressed={active}
+              className={`pst-preset-row ${active ? 'is-active' : ''}`}
+              onClick={() => selectPreset(p.id)}
+              title={`${p.name} - ${p.tagline}`}
+            >
+              <span className="pst-preset-thumb pst-paper-checker">
+                <BrushPreview settings={p.settings} color={primary} mini />
+              </span>
+              <span className="pst-preset-text">
+                <strong>{p.name}</strong>
+                <small>{p.tagline}</small>
+              </span>
+              <span className="pst-preset-meta">
+                {p.settings.mixer?.enabled && <em>Mix</em>}
+                <b>{Math.round(p.settings.size)}</b>
+              </span>
+              {active && (
+                <span className="pst-preset-check" aria-hidden="true">
+                  <Check size={12} strokeWidth={3} />
+                </span>
+              )}
+            </button>
+          );
+        })}
+        {presets.length === 0 && <p className="pst-empty">No brushes match that search.</p>}
+      </div>
+
+      <section className={`pst-mixer-panel ${mixerOn ? 'is-on' : ''}`} aria-label="Paint mixing">
+        <div className="pst-mixer-head">
+          <div>
+            <strong>Paint mixing</strong>
+            <small>Carry paint, pick up canvas colors and blend wet edges.</small>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={mixerOn}
+            aria-label="Enable paint mixing"
+            className={`pst-switch ${mixerOn ? 'is-on' : ''}`}
+            onClick={toggleMixer}
+          >
+            <span />
+          </button>
+        </div>
+        {mixerOn ? (
+          <>
+            <div className="pst-seg pst-seg-3" role="tablist" aria-label="Paint mixing model">
+              {MIX_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={mix.colorMixing === m.id}
+                  className={mix.colorMixing === m.id ? 'is-active' : ''}
+                  onClick={() => updateMixer({ colorMixing: m.id })}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <p className="pst-mixer-hint">{activeMixHint}</p>
+            <div className="pst-range-grid">
+              <RangeField label="Wetness" value={mix.wet} min={0} max={100} display={`${Math.round(mix.wet)}%`} onChange={(v) => updateMixer({ wet: v })} />
+              <RangeField label="Paint load" value={mix.load} min={0} max={100} display={`${Math.round(mix.load)}%`} onChange={(v) => updateMixer({ load: v })} />
+              <RangeField label="Mix strength" value={mix.mix} min={0} max={100} display={`${Math.round(mix.mix)}%`} onChange={(v) => updateMixer({ mix: v })} />
+              <RangeField label="Paint carry" value={mix.paintLife} min={0} max={100} display={`${Math.round(mix.paintLife)}%`} onChange={(v) => updateMixer({ paintLife: v })} />
+              <RangeField label="Bristle blend" value={mix.diffusion} min={0} max={100} display={`${Math.round(mix.diffusion)}%`} onChange={(v) => updateMixer({ diffusion: v })} />
+              {mix.colorMixing === 'perceptual' && (
+                <RangeField label="Perceptual blend" value={mix.perceptual} min={0} max={100} display={`${Math.round(mix.perceptual)}%`} onChange={(v) => updateMixer({ perceptual: v })} />
+              )}
+              {mix.colorMixing === 'pigment' && (
+                <RangeField label="Hue vividness" value={mix.hueBlend} min={0} max={100} display={`${Math.round(mix.hueBlend)}%`} onChange={(v) => updateMixer({ hueBlend: v })} />
+              )}
+            </div>
+            <div className="pst-switch-grid">
+              <SwitchRow label="Auto load" hint="Reload brush color each stroke" checked={mix.autoLoad} onChange={(v) => updateMixer({ autoLoad: v })} />
+              <SwitchRow label="Auto clean" hint="Clear carried paint after each stroke" checked={mix.autoClean} onChange={(v) => updateMixer({ autoClean: v })} />
+              <SwitchRow label="Sample merged" hint="Pick up from all visible layers" checked={mix.sampleAllLayers} onChange={(v) => updateMixer({ sampleAllLayers: v })} />
+              <SwitchRow label="Mix with canvas" hint="Blend deposit with paint already on the layer" checked={mix.mixWithCanvas} onChange={(v) => updateMixer({ mixWithCanvas: v })} />
+            </div>
+            {mix.colorMixing !== 'regular' && (
+              <div className="pst-blend-sample" aria-label="Color mixing sample">
+                <span>{mix.colorMixing === 'pigment' ? 'Pigment blend' : 'Perceptual blend'}</span>
+                <div className="pst-blend-strip">
+                  {[0, 0.25, 0.5, 0.75, 1].map((t) => {
+                    const c = mixColorRgb(
+                      { r: 30, g: 64, b: 175 },
+                      { r: 250, g: 204, b: 21 },
+                      t,
+                      mix.colorMixing,
+                      { perceptualStrength: mix.perceptual / 100, hueBlend: mix.hueBlend / 100 },
+                    );
+                    return <i key={t} style={{ background: `rgb(${c.r}, ${c.g}, ${c.b})` }} title={`rgb(${c.r}, ${c.g}, ${c.b})`} />;
+                  })}
+                </div>
+              </div>
+            )}
+          </>
+        ) : (
+          <p className="pst-mixer-off">Turn on Paint mixing to add a wet reservoir to this brush. Try a <strong>Mix</strong> preset for ready-made pigment, oil, watercolor and blender brushes.</p>
+        )}
+      </section>
+
+      <details className="pst-details">
+        <summary>
+          <span>Brush lab</span>
+          <small>Flow, hardness, texture, spacing, pressure and blend</small>
+          <ChevronDown size={15} />
+        </summary>
+        <div className="pst-range-grid">
+          <RangeField label="Flow" value={pct(brush.flow)} min={1} max={100} display={`${pct(brush.flow)}%`} onChange={(v) => setBrush({ flow: v / 100 })} />
+          <RangeField label="Hardness" value={pct(brush.hardness)} min={0} max={100} display={`${pct(brush.hardness)}%`} onChange={(v) => setBrush({ hardness: v / 100 })} />
+          <RangeField label="Spacing" value={Math.round(brush.spacing * 100)} min={2} max={60} display={`${pct(brush.spacing)}%`} onChange={(v) => setBrush({ spacing: v / 100 })} />
+          <RangeField label="Texture" value={pct(brush.texture)} min={0} max={100} display={`${pct(brush.texture)}%`} onChange={(v) => setBrush({ texture: v / 100 })} />
+          <RangeField label="Jitter" value={pct(brush.jitter)} min={0} max={100} display={`${pct(brush.jitter)}%`} onChange={(v) => setBrush({ jitter: v / 100 })} />
+          <RangeField label="Stabilizer" value={pct(brush.stabilizer)} min={0} max={95} display={`${pct(brush.stabilizer)}%`} onChange={(v) => setBrush({ stabilizer: v / 100 })} />
+          {brush.tip === 'flat' && (
+            <>
+              <RangeField label="Nib angle" value={brush.angle} min={-90} max={90} display={`${brush.angle} deg`} onChange={(v) => setBrush({ angle: v })} />
+              <RangeField label="Nib thickness" value={Math.round(brush.flatness * 100)} min={8} max={100} display={`${pct(brush.flatness)}%`} onChange={(v) => setBrush({ flatness: v / 100 })} />
+            </>
+          )}
+        </div>
+        <div className="pst-chip-row">
+          <button type="button" className={`pst-chip ${brush.pressureSize ? 'is-active' : ''}`} aria-pressed={brush.pressureSize} onClick={() => setBrush({ pressureSize: !brush.pressureSize })} title="Pen pressure controls stroke width">
+            Pressure to size
+          </button>
+          <button type="button" className={`pst-chip ${brush.pressureOpacity ? 'is-active' : ''}`} aria-pressed={brush.pressureOpacity} onClick={() => setBrush({ pressureOpacity: !brush.pressureOpacity })} title="Pen pressure controls stroke opacity">
+            Pressure to opacity
+          </button>
+        </div>
+        <label className="pst-select-field">
+          <span>Blend mode</span>
+          <select className="pst-select" value={brush.blend} onChange={(e) => setBrush({ blend: e.target.value as BlendMode })}>
+            {BLEND_MODES.filter((b) => ['source-over', 'multiply', 'screen', 'overlay', 'soft-light', 'hard-light', 'color-dodge', 'difference', 'lighter'].includes(b.id)).map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </details>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Color wheel sheet                                                  */
+/* ------------------------------------------------------------------ */
+
+const COLOR_SWATCHES = [
+  '#0b1020', '#1f2937', '#475569', '#94a3b8', '#e2e8f0', '#ffffff', '#7f1d1d', '#dc2626',
+  '#ff6b4a', '#f59e0b', '#fde047', '#a3e635', '#22c55e', '#0d9488', '#22d3ee', '#3b82f6',
+  '#6366f1', '#8b5cf6', '#d946ef', '#ec4899', '#f9a8d4', '#78350f', '#b45309', '#d6a77a',
+];
+
+const WHEEL_SIZE = 236;
+const WHEEL_C = WHEEL_SIZE / 2;
+const RING_OUT = 112;
+const RING_IN = 86;
+const DIA_R = 68;
+const RING_MID = (RING_OUT + RING_IN) / 2;
+
+function buildWheelBase(hue: number): HTMLCanvasElement {
+  const cv = document.createElement('canvas');
+  cv.width = WHEEL_SIZE;
+  cv.height = WHEEL_SIZE;
+  const ctx = cv.getContext('2d')!;
+  const img = ctx.createImageData(WHEEL_SIZE, WHEEL_SIZE);
+  const data = img.data;
+  for (let y = 0; y < WHEEL_SIZE; y++) {
+    for (let x = 0; x < WHEEL_SIZE; x++) {
+      const dx = x + 0.5 - WHEEL_C;
+      const dy = y + 0.5 - WHEEL_C;
+      const r = Math.hypot(dx, dy);
+      let rgb: { r: number; g: number; b: number } | null = null;
+      let a = 0;
+      const ringAlpha = Math.min(r - RING_IN + 0.5, RING_OUT - r + 0.5);
+      if (ringAlpha > 0) {
+        let h = (Math.atan2(dy, dx) * 180) / Math.PI;
+        if (h < 0) h += 360;
+        rgb = hsvToRgb(h, 1, 1);
+        a = clamp(ringAlpha, 0, 1);
+      } else {
+        const l1 = Math.abs(dx) + Math.abs(dy);
+        const diaAlpha = DIA_R - l1 + 0.5;
+        if (diaAlpha > 0) {
+          const s = clamp((1 + (dx + dy) / DIA_R) / 2, 0, 1);
+          const v = clamp((1 + (dx - dy) / DIA_R) / 2, 0, 1);
+          rgb = hsvToRgb(hue, s, v);
+          a = clamp(diaAlpha, 0, 1);
+        }
+      }
+      if (!rgb || a <= 0) continue;
+      const i = (y * WHEEL_SIZE + x) * 4;
+      data[i] = Math.round(rgb.r);
+      data[i + 1] = Math.round(rgb.g);
+      data[i + 2] = Math.round(rgb.b);
+      data[i + 3] = Math.round(a * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+}
+
+function ColorWheelSheet({ onClose }: { onClose: () => void }) {
+  const primary = useStudio((s) => s.primary);
+  const recentColors = useStudio((s) => s.recentColors);
+  const setPrimary = useStudio((s) => s.setPrimary);
+  const [tab, setTab] = useState<'Palette' | 'RGB' | 'HSB'>('Palette');
+  const [hue, setHue] = useState(() => {
+    const hsv = rgbToHsv(primary.r, primary.g, primary.b);
+    return hsv.s > 0.01 && hsv.v > 0.01 ? hsv.h : 0;
+  });
+  const [hexInput, setHexInput] = useState(rgbToHex(primary.r, primary.g, primary.b));
+  const [hexFocused, setHexFocused] = useState(false);
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const dragRef = useRef<'ring' | 'diamond' | null>(null);
+  const hueRef = useRef(hue);
+  const hsvRef = useRef(rgbToHsv(primary.r, primary.g, primary.b));
+  const primaryRef = useRef(primary);
+  const baseRef = useRef<{ hue: number; canvas: HTMLCanvasElement } | null>(null);
+  hueRef.current = hue;
+  primaryRef.current = primary;
+
+  useEffect(() => {
+    if (dragRef.current) return;
+    const hsv = rgbToHsv(primary.r, primary.g, primary.b);
+    hsvRef.current = hsv;
+    if (hsv.s > 0.01 && hsv.v > 0.01) {
+      setHue(hsv.h);
+      hueRef.current = hsv.h;
+    }
+  }, [primary.r, primary.g, primary.b]);
+
+  useEffect(() => {
+    if (!hexFocused) setHexInput(rgbToHex(primary.r, primary.g, primary.b));
+  }, [primary.r, primary.g, primary.b, hexFocused]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(WHEEL_SIZE * dpr) || canvas.height !== Math.round(WHEEL_SIZE * dpr)) {
+      canvas.width = Math.round(WHEEL_SIZE * dpr);
+      canvas.height = Math.round(WHEEL_SIZE * dpr);
+    }
+    const ctx = canvas.getContext('2d')!;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, WHEEL_SIZE, WHEEL_SIZE);
+    if (!baseRef.current || baseRef.current.hue !== hue) {
+      baseRef.current = { hue, canvas: buildWheelBase(hue) };
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(baseRef.current.canvas, 0, 0, WHEEL_SIZE, WHEEL_SIZE);
+
+    // Ring thumb (current hue)
+    const hr = (hue * Math.PI) / 180;
+    const rx = WHEEL_C + Math.cos(hr) * RING_MID;
+    const ry = WHEEL_C + Math.sin(hr) * RING_MID;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+    ctx.shadowBlur = 5;
+    ctx.shadowOffsetY = 1;
+    ctx.beginPath();
+    ctx.arc(rx, ry, 8, 0, Math.PI * 2);
+    ctx.fillStyle = `rgb(${hsvToRgb(hue, 1, 1).r}, ${hsvToRgb(hue, 1, 1).g}, ${hsvToRgb(hue, 1, 1).b})`;
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.restore();
+
+    // Diamond thumb (saturation + brightness)
+    const hsvNow = rgbToHsv(primary.r, primary.g, primary.b);
+    const s = dragRef.current === 'diamond' ? hsvRef.current.s : hsvNow.s;
+    const v = dragRef.current === 'diamond' ? hsvRef.current.v : hsvNow.v;
+    const tx = WHEEL_C + (s + v - 1) * DIA_R;
+    const ty = WHEEL_C + (s - v) * DIA_R;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+    ctx.shadowBlur = 5;
+    ctx.shadowOffsetY = 1;
+    ctx.beginPath();
+    ctx.arc(tx, ty, 7.5, 0, Math.PI * 2);
+    ctx.fillStyle = colorToCss(primary, 1);
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.lineWidth = 2.75;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+    ctx.restore();
+  }, [hue, primary]);
+
+  const applySV = (s: number, v: number) => {
+    const ns = clamp(s, 0, 1);
+    const nv = clamp(v, 0, 1);
+    hsvRef.current = { h: hueRef.current, s: ns, v: nv };
+    const rgb = hsvToRgb(hueRef.current, ns, nv);
+    setPrimary({ ...rgb, a: primaryRef.current.a }, false);
+  };
+
+  const applyHue = (h: number) => {
+    const nh = ((h % 360) + 360) % 360;
+    hueRef.current = nh;
+    setHue(nh);
+    let { s, v } = hsvRef.current;
+    if (s < 0.01) s = 1;
+    if (v < 0.01) v = 1;
+    hsvRef.current = { h: nh, s, v };
+    const rgb = hsvToRgb(nh, s, v);
+    setPrimary({ ...rgb, a: primaryRef.current.a }, false);
+  };
+
+  const wheelPoint = (clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    return {
+      dx: ((clientX - rect.left) * WHEEL_SIZE) / rect.width - WHEEL_C,
+      dy: ((clientY - rect.top) * WHEEL_SIZE) / rect.height - WHEEL_C,
+    };
+  };
+
+  const applyWheelDrag = (mode: 'ring' | 'diamond', clientX: number, clientY: number) => {
+    const pt = wheelPoint(clientX, clientY);
+    if (!pt) return;
+    if (mode === 'ring') {
+      applyHue((Math.atan2(pt.dy, pt.dx) * 180) / Math.PI);
+    } else {
+      applySV((1 + (pt.dx + pt.dy) / DIA_R) / 2, (1 + (pt.dx - pt.dy) / DIA_R) / 2);
+    }
+  };
+
+  const onWheelDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const pt = wheelPoint(e.clientX, e.clientY);
+    if (!pt) return;
+    const r = Math.hypot(pt.dx, pt.dy);
+    if (r >= RING_IN - 7 && r <= RING_OUT + 7) dragRef.current = 'ring';
+    else if (Math.abs(pt.dx) + Math.abs(pt.dy) <= DIA_R + 8) dragRef.current = 'diamond';
+    else return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    applyWheelDrag(dragRef.current, e.clientX, e.clientY);
+  };
+  const onWheelMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragRef.current) return;
+    applyWheelDrag(dragRef.current, e.clientX, e.clientY);
+  };
+  const onWheelUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    setPrimary(useStudio.getState().primary, true);
+  };
+
+  const commitHex = (value: string) => {
+    const raw = value.trim();
+    const m = /^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$/.exec(raw);
+    if (!m) {
+      setHexInput(rgbToHex(primary.r, primary.g, primary.b));
+      return;
+    }
+    const rgb = hexToRgb(m[1]);
+    setHexInput(rgbToHex(rgb.r, rgb.g, rgb.b));
+    setPrimary({ ...rgb, a: useStudio.getState().primary.a }, true);
+  };
+
+  const pickSwatch = (hex: string) => {
+    const rgb = hexToRgb(hex);
+    setPrimary({ ...rgb, a: 1 }, true);
+  };
+
+  const currentHsv = rgbToHsv(primary.r, primary.g, primary.b);
+  const alphaPct = Math.round(primary.a * 100);
+  const setChannel = (key: 'r' | 'g' | 'b', value: number) => {
+    const cur = useStudio.getState().primary;
+    setPrimary({ ...cur, [key]: clamp(Math.round(value), 0, 255) }, false);
+  };
+  const setHsb = (h: number, s: number, v: number) => {
+    const ns = clamp(s, 0, 1);
+    const nv = clamp(v, 0, 1);
+    hueRef.current = h;
+    setHue(h);
+    hsvRef.current = { h, s: ns, v: nv };
+    const rgb = hsvToRgb(h, ns, nv);
+    setPrimary({ ...rgb, a: primaryRef.current.a }, false);
+  };
+
+  return (
+    <>
+      <SheetHead title="Color" onClose={onClose} />
+      <div className="pst-wheel-wrap">
+        <canvas
+          ref={canvasRef}
+          className="pst-wheel-canvas"
+          style={{ width: WHEEL_SIZE, height: WHEEL_SIZE }}
+          onPointerDown={onWheelDown}
+          onPointerMove={onWheelMove}
+          onPointerUp={onWheelUp}
+          onPointerCancel={onWheelUp}
+          aria-label="Color wheel with inner saturation and brightness diamond"
+          role="slider"
+          aria-valuetext={`${rgbToHex(primary.r, primary.g, primary.b)}, hue ${Math.round(hue)} degrees`}
+        />
+      </div>
+
+      <div className="pst-color-readout">
+        <label className="pst-hex-field">
+          <span>HEX</span>
+          <input
+            value={hexInput}
+            spellCheck={false}
+            maxLength={7}
+            aria-label="Hex color"
+            onFocus={(e) => {
+              setHexFocused(true);
+              e.currentTarget.select();
+            }}
+            onChange={(e) => {
+              setHexInput(e.target.value);
+              const m = /^#?([0-9a-fA-F]{6})$/.exec(e.target.value.trim());
+              if (m) {
+                const rgb = hexToRgb(m[1]);
+                setPrimary({ ...rgb, a: useStudio.getState().primary.a }, false);
+              }
+            }}
+            onBlur={(e) => {
+              setHexFocused(false);
+              commitHex(e.target.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+            }}
+          />
+        </label>
+        <span className="pst-color-preview" style={{ background: colorToCss(primary, primary.a) }} title="Current color" />
+        <span className="pst-color-rgb-label">
+          {Math.round(primary.r)}, {Math.round(primary.g)}, {Math.round(primary.b)}
+        </span>
+      </div>
+
+      <div className="pst-color-alpha">
+        <RangeField
+          label="Alpha"
+          value={alphaPct}
+          min={0}
+          max={100}
+          display={`${alphaPct}%`}
+          onChange={(v) => setPrimary({ ...useStudio.getState().primary, a: v / 100 }, false)}
+        />
+      </div>
+
+      <div className="pst-tabs-scroll pst-color-tabs" role="tablist" aria-label="Color picker mode">
+        {(['Palette', 'RGB', 'HSB'] as const).map((t) => (
+          <button key={t} type="button" role="tab" aria-selected={tab === t} className={`pst-tab ${tab === t ? 'is-active' : ''}`} onClick={() => setTab(t)}>
+            {t}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'Palette' && (
+        <div className="pst-palette-panel">
+          <span className="pst-panel-label">Recent</span>
+          <div className="pst-swatch-grid is-recent">
+            {Array.from({ length: 8 }).map((_, i) => {
+              const c = recentColors[i];
+              if (!c) return <span key={`empty-${i}`} className="pst-swatch is-empty" aria-hidden="true" />;
+              return (
+                <button
+                  key={`${i}-${c.r}-${c.g}-${c.b}`}
+                  type="button"
+                  className="pst-swatch"
+                  style={{ background: colorToCss(c, 1) }}
+                  title={rgbToHex(c.r, c.g, c.b)}
+                  aria-label={`Recent color ${rgbToHex(c.r, c.g, c.b)}`}
+                  onClick={() => setPrimary({ ...c, a: 1 }, true)}
+                />
+              );
+            })}
+          </div>
+          <span className="pst-panel-label">Palette</span>
+          <div className="pst-swatch-grid">
+            {COLOR_SWATCHES.map((hex) => (
+              <button
+                key={hex}
+                type="button"
+                className={`pst-swatch ${hex.toLowerCase() === rgbToHex(primary.r, primary.g, primary.b).toLowerCase() ? 'is-active' : ''}`}
+                style={{ background: hex }}
+                onClick={() => pickSwatch(hex)}
+                title={hex}
+                aria-label={`Choose ${hex}`}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === 'RGB' && (
+        <div className="pst-color-sliders">
+          <RangeField label="Red" value={Math.round(primary.r)} min={0} max={255} display={`${Math.round(primary.r)}`} accent="rgb(255, 86, 86)" onChange={(v) => setChannel('r', v)} />
+          <RangeField label="Green" value={Math.round(primary.g)} min={0} max={255} display={`${Math.round(primary.g)}`} accent="rgb(74, 214, 128)" onChange={(v) => setChannel('g', v)} />
+          <RangeField label="Blue" value={Math.round(primary.b)} min={0} max={255} display={`${Math.round(primary.b)}`} accent="rgb(88, 138, 255)" onChange={(v) => setChannel('b', v)} />
+        </div>
+      )}
+
+      {tab === 'HSB' && (
+        <div className="pst-color-sliders">
+          <RangeField
+            label="Hue"
+            value={Math.round(hue)}
+            min={0}
+            max={360}
+            display={`${Math.round(hue)} deg`}
+            accent="rgb(236, 112, 255)"
+            onChange={(v) => {
+              let s = currentHsv.s;
+              let b = currentHsv.v;
+              if (s < 0.01) s = 1;
+              if (b < 0.01) b = 0.6;
+              setHsb(v, s, b);
+            }}
+          />
+          <RangeField
+            label="Saturation"
+            value={Math.round(currentHsv.s * 100)}
+            min={0}
+            max={100}
+            display={`${Math.round(currentHsv.s * 100)}%`}
+            accent="rgb(255, 154, 92)"
+            onChange={(v) => setHsb(hue, v / 100, currentHsv.v)}
+          />
+          <RangeField
+            label="Brightness"
+            value={Math.round(currentHsv.v * 100)}
+            min={0}
+            max={100}
+            display={`${Math.round(currentHsv.v * 100)}%`}
+            accent="rgb(255, 255, 255)"
+            onChange={(v) => setHsb(hue, currentHsv.s, v / 100)}
+          />
+        </div>
+      )}
+      <button
+        type="button"
+        className="pst-soft-btn pst-wide-btn pst-eyedrop-link"
+        onClick={() => {
+          useStudio.getState().setActiveTool('eyedropper');
+          onClose();
+        }}
+      >
+        Pick color from canvas with Eyedropper
+      </button>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Layers sheet                                                       */
+/* ------------------------------------------------------------------ */
+
+function LayerAction({
+  label,
+  onClick,
+  disabled,
+  active,
+  children,
+}: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  active?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      className={`pst-layer-action ${active ? 'is-active' : ''}`}
+      onClick={onClick}
+      disabled={disabled}
+      title={label}
+      aria-label={label}
+      aria-pressed={active}
+    >
+      {children}
+    </button>
+  );
+}
+
+function LayerSheet({ onClose }: { onClose: () => void }) {
+  const doc = useStudio((s) => s.doc);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (renamingId) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [renamingId]);
+
+  if (!doc) return null;
+  const layers = doc.layers;
+  const active = layers.find((l) => l.id === doc.activeLayerId) ?? layers[0];
+  const activeIndexTop = layers.findIndex((l) => l.id === active?.id);
+  const canMoveUp = activeIndexTop > 0;
+  const canMoveDown = activeIndexTop >= 0 && activeIndexTop < layers.length - 1;
+  const canMerge = activeIndexTop >= 0 && activeIndexTop < layers.length - 1;
+
+  const commitRename = () => {
+    if (renamingId) engine.renameLayer(renamingId, renameValue);
+    setRenamingId(null);
+  };
+
+  return (
+    <>
+      <SheetHead title="Layer" onClose={onClose} sub={`${layers.length} ${layers.length === 1 ? 'layer' : 'layers'}`} />
+      <div className="pst-layers-body">
+        <aside className="pst-layer-preview">
+          <div className="pst-layer-preview-frame pst-paper-checker">
+            {active ? <img src={active.thumbnail} alt="Active layer preview" draggable={false} /> : null}
+          </div>
+          <strong>{active?.name ?? 'No layer'}</strong>
+          <small>
+            {activeIndexTop >= 0 ? `Layer ${activeIndexTop + 1} from top` : ''}
+          </small>
+          <div className="pst-layer-preview-meta">
+            <span>{active ? `${Math.round(active.opacity * 100)}%` : ''}</span>
+            <span>{active ? BLEND_MODES.find((b) => b.id === active.blendMode)?.label ?? active.blendMode : ''}</span>
+          </div>
+        </aside>
+
+        <div className="pst-layer-list" role="listbox" aria-label="Layers">
+          {layers.map((layer, i) => {
+            const isActive = layer.id === active?.id;
+            const blendLabel = BLEND_MODES.find((b) => b.id === layer.blendMode)?.label ?? layer.blendMode;
+            return (
+              <div
+                key={layer.id}
+                role="option"
+                aria-selected={isActive}
+                className={`pst-layer-card ${isActive ? 'is-active' : ''} ${layer.visible ? '' : 'is-hidden'}`}
+                onClick={() => engine.setActiveLayer(layer.id)}
+                onDoubleClick={() => {
+                  setRenamingId(layer.id);
+                  setRenameValue(layer.name);
+                }}
+                title={`${layer.name} - double-click to rename`}
+              >
+                <div className="pst-layer-card-top">
+                  <button
+                    type="button"
+                    className="pst-layer-eye"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      engine.applyLayerMeta(layer.id, { visible: !layer.visible }, layer.visible ? 'Hide layer' : 'Show layer');
+                    }}
+                    title={layer.visible ? 'Hide layer' : 'Show layer'}
+                    aria-label={layer.visible ? `Hide ${layer.name}` : `Show ${layer.name}`}
+                  >
+                    {layer.visible ? <Eye size={14} /> : <EyeOff size={14} />}
+                  </button>
+                  <span className="pst-layer-index">{layers.length - i}</span>
+                  <span className="pst-layer-badges">
+                    {layer.clipping && (
+                      <span title="Clipped to layer below">
+                        <Layers size={11} />
+                      </span>
+                    )}
+                    {layer.alphaLock && <span title="Alpha locked">A</span>}
+                    {layer.locked && (
+                      <span title="Locked">
+                        <Lock size={11} />
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <div className="pst-layer-card-main">
+                  <div className="pst-layer-thumb pst-paper-checker">
+                    <img src={layer.thumbnail} alt="" draggable={false} />
+                  </div>
+                  <div className="pst-layer-card-info">
+                    {renamingId === layer.id ? (
+                      <input
+                        ref={inputRef}
+                        className="pst-layer-rename"
+                        value={renameValue}
+                        maxLength={48}
+                        aria-label="Layer name"
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setRenameValue(e.target.value)}
+                        onBlur={commitRename}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') commitRename();
+                          if (e.key === 'Escape') setRenamingId(null);
+                        }}
+                      />
+                    ) : (
+                      <strong className="pst-layer-name">{layer.name}</strong>
+                    )}
+                    <span className="pst-layer-opacity-text">{Math.round(layer.opacity * 100)}%</span>
+                    <small>{blendLabel}</small>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="pst-layer-actions" role="toolbar" aria-label="Layer actions">
+        <LayerAction label="Add layer" onClick={() => engine.addLayer()}>
+          <Plus size={17} />
+        </LayerAction>
+        <LayerAction label="Duplicate layer" onClick={() => engine.duplicateLayer(active?.id)} disabled={!active}>
+          <Copy size={16} />
+        </LayerAction>
+        <LayerAction label="Merge down" onClick={() => engine.mergeDown(active?.id)} disabled={!active || !canMerge}>
+          <Merge size={16} />
+        </LayerAction>
+        <LayerAction label="Move layer up" onClick={() => engine.moveLayer(active.id, 1)} disabled={!active || !canMoveUp}>
+          <ChevronUp size={17} />
+        </LayerAction>
+        <LayerAction label="Move layer down" onClick={() => engine.moveLayer(active.id, -1)} disabled={!active || !canMoveDown}>
+          <ChevronDown size={17} />
+        </LayerAction>
+        <LayerAction label="Delete layer" onClick={() => engine.deleteLayer(active?.id)} disabled={!active || layers.length <= 1}>
+          <Trash2 size={16} />
+        </LayerAction>
+        <LayerAction
+          label={active?.locked ? 'Unlock layer' : 'Lock layer'}
+          active={!!active?.locked}
+          disabled={!active}
+          onClick={() => active && engine.applyLayerMeta(active.id, { locked: !active.locked }, active.locked ? 'Unlock layer' : 'Lock layer')}
+        >
+          {active?.locked ? <Lock size={16} /> : <LockOpen size={16} />}
+        </LayerAction>
+        <LayerAction
+          label={active?.alphaLock ? 'Disable alpha lock' : 'Enable alpha lock'}
+          active={!!active?.alphaLock}
+          disabled={!active}
+          onClick={() => active && engine.applyLayerMeta(active.id, { alphaLock: !active.alphaLock }, active.alphaLock ? 'Disable alpha lock' : 'Enable alpha lock')}
+        >
+          <span className="pst-alpha-glyph">A</span>
+        </LayerAction>
+        <LayerAction
+          label={active?.clipping ? 'Release clipping mask' : 'Clip to layer below'}
+          active={!!active?.clipping}
+          disabled={!active}
+          onClick={() => active && engine.applyLayerMeta(active.id, { clipping: !active.clipping }, active.clipping ? 'Release clipping' : 'Clip to layer below')}
+        >
+          <Layers size={16} />
+        </LayerAction>
+      </div>
+
+      {active && (
+        <div className="pst-layer-footer">
+          <label className="pst-select-field">
+            <span>Blend</span>
+            <select
+              className="pst-select"
+              value={active.blendMode}
+              aria-label="Layer blend mode"
+              onChange={(e) => engine.applyLayerMeta(active.id, { blendMode: e.target.value as BlendMode }, 'Blend mode')}
+            >
+              {BLEND_MODES.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="pst-layer-opacity-control">
+            <span>Opacity</span>
+            <input
+              type="range"
+              className="pst-range"
+              min={0}
+              max={100}
+              value={Math.round(active.opacity * 100)}
+              aria-label="Layer opacity"
+              style={{ '--pct': `${Math.round(active.opacity * 100)}%` } as CSSProperties}
+              onPointerDown={() => engine.beginInteraction('Layer opacity')}
+              onChange={(e) => engine.updateLayerLive(active.id, { opacity: Number(e.target.value) / 100 })}
+              onPointerUp={() => engine.endInteraction()}
+              onKeyDown={() => engine.beginInteraction('Layer opacity')}
+              onKeyUp={() => engine.endInteraction()}
+              onBlur={() => engine.endInteraction()}
+            />
+            <b>{Math.round(active.opacity * 100)}%</b>
+          </label>
+        </div>
+      )}
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  App menu sheet                                                     */
+/* ------------------------------------------------------------------ */
+
+function MenuSheet({
+  onClose,
+  onOpen,
+  onBack,
+}: {
+  onClose: () => void;
+  onOpen: (id: Exclude<SheetId, null>) => void;
+  onBack: () => void;
+}) {
+  const openModal = useStudio((s) => s.openModal);
+  const updateReady = usePwa((s) => s.updateReady);
+  const items: { label: string; hint: string; icon: ReactNode; run: () => void; dot?: boolean }[] = [
+    { label: 'Export artwork...', hint: 'PNG, JPEG, GIF, video or project file', icon: <Download size={17} />, run: () => onOpen('export') },
+    { label: 'Save to My Gallery', hint: 'Stored locally on this device', icon: <Save size={17} />, run: () => void saveCurrentToGallery() },
+    { label: 'Timelapse...', hint: 'Preview and export the speedpaint', icon: <Play size={17} />, run: () => openModal({ type: 'timelapse' }) },
+    { label: 'Gestures & touch...', hint: 'Two-finger undo, Quick Eyedropper, palm rejection', icon: <Smartphone size={17} />, run: () => openModal({ type: 'touch' }) },
+    { label: 'Gestures & shortcuts...', hint: 'Keyboard and canvas gestures', icon: <Keyboard size={17} />, run: () => openModal({ type: 'shortcuts' }) },
+    { label: 'Versions & updates...', hint: 'Changelog, offline status and updates', icon: <RefreshCw size={17} />, run: () => openModal({ type: 'updates' }), dot: updateReady },
+    { label: 'About The Free 2D App', hint: `Version ${APP_VERSION}`, icon: <Info size={17} />, run: () => openModal({ type: 'about' }) },
+  ];
+  return (
+    <>
+      <SheetHead title="Menu" onClose={onClose} />
+      <div className="pst-menu-top">
+        <ModeSwitch />
+        <TitleField />
+      </div>
+      <div className="pst-menu-list">
+        {items.map((it) => (
+          <button
+            key={it.label}
+            type="button"
+            className="pst-menu-item"
+            onClick={() => {
+              it.run();
+              if (it.label !== 'Export artwork...') onClose();
+            }}
+          >
+            <span className="pst-menu-item-icon">{it.icon}</span>
+            <span className="pst-menu-item-text">
+              <strong>
+                {it.label}
+                {it.dot && <i className="pst-update-dot" title="An update is ready" />}
+              </strong>
+              <small>{it.hint}</small>
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="pst-menu-footer">
+        <button
+          type="button"
+          className="pst-back-gallery"
+          onClick={() => {
+            onClose();
+            onBack();
+          }}
+        >
+          <ChevronLeft size={17} /> Back to My Gallery
+        </button>
+        <span className="pst-version">v{APP_VERSION}</span>
+      </div>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Export sheet                                                       */
+/* ------------------------------------------------------------------ */
+
+function ExportSheet({ onClose }: { onClose: () => void }) {
+  const doc = useStudio((s) => s.doc);
+  const openModal = useStudio((s) => s.openModal);
+  const frameCount = doc?.frames.length ?? 1;
+  const animationReady = !!doc?.animationInitialized;
+  const canAnimate = animationReady && frameCount > 1;
+  const items: { label: string; hint: string; icon: ReactNode; disabled?: boolean; run: () => void }[] = [
+    { label: 'PNG image', hint: 'Current frame with transparent background', icon: <ImageIcon size={17} />, run: () => void engine.exportStill('png') },
+    { label: 'JPEG image', hint: 'Current frame with a white background', icon: <ImageIcon size={17} />, run: () => void engine.exportStill('jpeg') },
+    {
+      label: 'Animation video',
+      hint: canAnimate ? 'MP4 (H.264) or browser fallback' : 'Add frames in Animate mode first',
+      icon: <Film size={17} />,
+      disabled: !canAnimate,
+      run: () => void engine.exportAnimationVideo(),
+    },
+    {
+      label: 'Animation GIF',
+      hint: canAnimate ? 'Looping GIF up to 720p' : 'Add frames in Animate mode first',
+      icon: <Clapperboard size={17} />,
+      disabled: !canAnimate,
+      run: () => void engine.exportAnimationGif(),
+    },
+    { label: 'Timelapse video / GIF...', hint: 'Preview and export the speedpaint', icon: <Play size={17} />, run: () => openModal({ type: 'timelapse' }) },
+    { label: 'Portable project (.f2d)', hint: 'Layers, frames and timelapse in one file', icon: <Download size={17} />, run: () => void engine.saveProjectAndDownload() },
+    { label: 'Save to My Gallery', hint: 'Keep it in the local gallery', icon: <Save size={17} />, run: () => void saveCurrentToGallery() },
+  ];
+  return (
+    <>
+      <SheetHead title="Export" onClose={onClose} sub="Save your artwork or share it" />
+      <div className="pst-menu-list pst-export-list">
+        {items.map((it) => (
+          <button
+            key={it.label}
+            type="button"
+            className="pst-menu-item pst-export-item"
+            disabled={it.disabled}
+            onClick={() => {
+              onClose();
+              it.run();
+            }}
+          >
+            <span className="pst-menu-item-icon">{it.icon}</span>
+            <span className="pst-menu-item-text">
+              <strong>{it.label}</strong>
+              <small>{it.hint}</small>
+            </span>
+          </button>
+        ))}
+      </div>
+      <p className="pst-sheet-hint">Exports are generated on this device. Nothing is uploaded.</p>
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Sheet host                                                         */
+/* ------------------------------------------------------------------ */
+
+export function PaintSheetHost({
+  sheet,
+  onClose,
+  onOpen,
+  onBack,
+}: {
+  sheet: SheetId;
+  onClose: () => void;
+  onOpen: (id: Exclude<SheetId, null>) => void;
+  onBack: () => void;
+}) {
+  if (!sheet) return null;
+  return (
+    <div className="pst-sheet-layer">
+      <div className="pst-sheet-backdrop" onPointerDown={(e) => e.target === e.currentTarget && onClose()} />
+      <section className={`pst-sheet pst-sheet-${sheet}`} role="dialog" aria-label={SHEET_TITLES[sheet]} data-sheet={sheet}>
+        {sheet === 'tools' && <ToolSheet onClose={onClose} />}
+        {sheet === 'brush' && <BrushSheet onClose={onClose} />}
+        {sheet === 'color' && <ColorWheelSheet onClose={onClose} />}
+        {sheet === 'layers' && <LayerSheet onClose={onClose} />}
+        {sheet === 'menu' && <MenuSheet onClose={onClose} onOpen={onOpen} onBack={onBack} />}
+        {sheet === 'export' && <ExportSheet onClose={onClose} />}
+      </section>
+    </div>
+  );
+}

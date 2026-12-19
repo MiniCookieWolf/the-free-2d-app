@@ -5,6 +5,7 @@ import App from './App';
 import { initPwa } from './pwa';
 import './styles.css';
 import './clean-theme.css';
+import './paint-studio.css';
 
 initPwa();
 

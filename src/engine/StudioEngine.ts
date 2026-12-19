@@ -12,6 +12,7 @@ import type {
   GradientSettings,
   LayerInfo,
   LayerTrackInfo,
+  MixerSettings,
   NewProjectOptions,
   OnionSettings,
   PlaybackState,
@@ -66,6 +67,17 @@ import {
   safeFilename,
 } from './exporters';
 import { buildDemoArtwork } from './demo';
+import {
+  mixPremultipliedPixel,
+  mixerGrain,
+  mixerLoadRetention,
+  mixerPickupRate,
+  resolveMixer,
+} from './colorMix';
+
+/** Reusable scratch pixel for the per-pixel wet-mixing loops (double precision
+ * avoids colour drift when hundreds of reservoir dabs accumulate). */
+const MIX_PIXEL_OUT = new Float64Array(4);
 
 export type ToolId =
   | 'brush'
@@ -225,6 +237,28 @@ interface StrokeGesture extends GestureBase {
   stampIndex: number;
   changed: boolean;
   dirty: boolean;
+  /** Present when this brush uses the wet paint-mixing reservoir. */
+  mixer?: MixerStrokeState;
+}
+
+interface ReservoirPaint {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+interface MixerStrokeState {
+  settings: MixerSettings;
+  /** Carried paint: straight sRGB colour (0–1) and amount (0–1). */
+  carriedR: number;
+  carriedG: number;
+  carriedB: number;
+  carriedA: number;
+  lastX: number;
+  lastY: number;
+  hasLast: boolean;
+  prevReservoir: ReservoirPaint | null;
 }
 
 interface SmudgeGesture extends GestureBase {
@@ -489,6 +523,8 @@ export class StudioEngine {
   private strokeCanvas: HTMLCanvasElement | null = null;
   private strokeCtx: CanvasRenderingContext2D | null = null;
   private captureCanvas: HTMLCanvasElement | null = null;
+  /** Paint left in the mixing brush between strokes when Auto clean is off. */
+  private mixerReservoir: ReservoirPaint | null = null;
 
   private layerThumbCache = new WeakMap<HTMLCanvasElement, string>();
   private frameThumbCache = new Map<string, { sig: string; url: string }>();
@@ -1638,7 +1674,8 @@ export class StudioEngine {
     if (!container) return;
     const cw = Math.max(1, container.clientWidth);
     const ch = Math.max(1, container.clientHeight);
-    const pad = Math.min(padding, Math.min(cw, ch) * 0.12);
+    // Full-bleed phone stages can afford to bring the artwork closer to the edge.
+    const pad = cw <= 520 ? Math.min(10, Math.min(cw, ch) * 0.035) : Math.min(padding, Math.min(cw, ch) * 0.12);
     const scale = clamp(Math.min((cw - pad * 2) / this.width, (ch - pad * 2) / this.height), 0.02, 2.5);
     this.view.scale = scale;
     this.view.rot = 0;
@@ -3033,6 +3070,9 @@ export class StudioEngine {
     let selectionChanged = false;
     switch (g.kind) {
       case 'stroke':
+        this.settleMixerStroke(g, true);
+        g.layer.canvas = g.original;
+        break;
       case 'smudge':
       case 'shape':
       case 'gradient':
@@ -3276,17 +3316,28 @@ export class StudioEngine {
     switch (g.kind) {
       case 'stroke': {
         if (g.changed) {
-          this.flushStrokePreview(g);
-          // Alpha-locked, erasing and fully transparent strokes can be visual no-ops
-          // (e.g. painting where an alpha-locked layer is empty). Don't pollute undo.
-          const needsCheck = g.alphaLock || g.erase || g.color.a <= 0.003;
+          // Mixing strokes write directly into the working layer; only ordinary
+          // strokes compose their preview buffer here.
+          if (!g.mixer) this.flushStrokePreview(g);
+          this.settleMixerStroke(g, false);
+          // Alpha-locked, erasing, mixing and fully transparent strokes can be
+          // visual no-ops. Don't pollute undo with unchanged pixels.
+          const needsCheck = g.alphaLock || g.erase || g.color.a <= 0.003 || !!g.mixer;
           if (needsCheck && !this.canvasesDiffer(g.original, g.working)) {
             g.layer.canvas = g.original;
             this.requestRender();
             break;
           }
-          this.pushHistory(g.erase ? 'Eraser stroke' : 'Brush stroke', g.prev, 0);
+          const label = g.erase
+            ? 'Eraser stroke'
+            : g.mixer
+              ? g.mixer.settings.colorMixing === 'pigment'
+                ? 'Pigment mixing stroke'
+                : 'Paint mixing stroke'
+              : 'Brush stroke';
+          this.pushHistory(label, g.prev, 0);
         } else {
+          this.settleMixerStroke(g, false);
           g.layer.canvas = g.original;
           this.requestRender();
         }
@@ -3410,6 +3461,12 @@ export class StudioEngine {
       };
     } else {
       const b = this.brush;
+      const mix = b.mixer?.enabled ? resolveMixer(b.mixer) : null;
+      const carried = mix
+        ? !mix.autoLoad && this.mixerReservoir
+          ? { ...this.mixerReservoir }
+          : { r: this.primary.r / 255, g: this.primary.g / 255, b: this.primary.b / 255, a: clamp(mix.load / 100, 0, 1) }
+        : null;
       g = {
         kind: 'stroke',
         pointerId: e.pointerId,
@@ -3441,15 +3498,36 @@ export class StudioEngine {
         stampIndex: 0,
         changed: false,
         dirty: false,
+        ...(mix && carried
+          ? {
+              mixer: {
+                settings: mix,
+                carriedR: carried.r,
+                carriedG: carried.g,
+                carriedB: carried.b,
+                carriedA: carried.a,
+                lastX: 0,
+                lastY: 0,
+                hasLast: false,
+                prevReservoir: this.mixerReservoir ? { ...this.mixerReservoir } : null,
+              },
+            }
+          : {}),
       };
     }
     this.gesture = g;
 
     // Initial dab right under the pointer for a responsive start.
-    const r = effectiveRadius(g.baseSize, g.pressure, g.pressureSize);
-    this.stampBuffer(g, pt.x, pt.y, r, g.pressure);
-    g.changed = true;
-    g.dirty = true;
+    if (g.mixer) {
+      this.mixerDab(g, pt.x, pt.y, g.pressure);
+      g.changed = true;
+      g.dirty = false;
+    } else {
+      const r = effectiveRadius(g.baseSize, g.pressure, g.pressureSize);
+      this.stampBuffer(g, pt.x, pt.y, r, g.pressure);
+      g.changed = true;
+      g.dirty = true;
+    }
     this.requestRender();
   }
 
@@ -3505,13 +3583,334 @@ export class StudioEngine {
       const t = clamp(traveled / dist, 0, 1);
       const x = from.x + dx * t;
       const y = from.y + dy * t;
-      this.stampBuffer(g, x, y, r, pr);
+      if (g.mixer) this.mixerDab(g, x, y, pr);
+      else this.stampBuffer(g, x, y, r, pr);
       g.carry = 0;
     }
     g.carry += dist - traveled;
     if (g.carry > 400) g.carry = 0;
     g.changed = true;
-    g.dirty = true;
+    if (!g.mixer) g.dirty = true;
+  }
+
+  /* ---------------- Wet paint-mixing brush ---------------- */
+
+  /**
+   * Deposit the currently carried paint for one dab at `(x, y)`. The pickup
+   * pass has already updated the reservoir; this loops the dab footprint and
+   * blends each pixel using the selected colour model.
+   */
+  private mixerDepositAt(
+    g: StrokeGesture,
+    s: MixerStrokeState,
+    x: number,
+    y: number,
+    radius: number,
+    seed: number,
+    pressure: number,
+  ) {
+    const wctx = g.working.getContext('2d');
+    if (!wctx) return;
+    const settings = s.settings;
+    const carriedA = clamp(s.carriedA, 0, 1);
+    if (carriedA <= 0.0004) return;
+    const cr = clamp(s.carriedR, 0, 1);
+    const cg = clamp(s.carriedG, 0, 1);
+    const cb = clamp(s.carriedB, 0, 1);
+    const W = this.width;
+    const H = this.height;
+    const flat = g.style.tip === 'flat';
+    const ang = flat ? (g.style.angle * Math.PI) / 180 : 0;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const flatness = clamp(g.style.flatness, 0.08, 1);
+    const ex = flat ? Math.abs(ca) * radius + Math.abs(sa) * radius * flatness : radius;
+    const ey = flat ? Math.abs(sa) * radius + Math.abs(ca) * radius * flatness : radius;
+    let x0 = Math.max(0, Math.floor(x - ex - 1));
+    let y0 = Math.max(0, Math.floor(y - ey - 1));
+    let x1 = Math.min(W, Math.ceil(x + ex + 1));
+    let y1 = Math.min(H, Math.ceil(y + ey + 1));
+    const sel = this.selection;
+    if (sel) {
+      x0 = Math.max(x0, Math.floor(sel.x));
+      y0 = Math.max(y0, Math.floor(sel.y));
+      x1 = Math.min(x1, Math.ceil(sel.x + sel.w));
+      y1 = Math.min(y1, Math.ceil(sel.y + sel.h));
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+    const bw = x1 - x0;
+    const bh = y1 - y0;
+    const img = wctx.getImageData(x0, y0, bw, bh);
+    const data = img.data;
+    const hardness = clamp(g.style.hardness, 0, 1);
+    const solid = hardness >= 0.985 ? 1 : hardness * 0.72;
+    const falloffPow = g.style.tip === 'soft' ? 1.65 : 1.35;
+    const texAmt = clamp(g.style.texture, 0, 1);
+    const textured = texAmt > 0.001;
+    const flow = effectiveFlow(g.flow, pressure, g.pressureOpacity);
+    const master = clamp(g.opacity, 0, 1);
+    const diffusion = clamp(settings.diffusion / 100, 0, 1);
+    const cfg = { perceptualStrength: settings.perceptual / 100, hueBlend: settings.hueBlend / 100 };
+    const out = MIX_PIXEL_OUT;
+    const wetMix = settings.mixWithCanvas;
+
+    for (let yy = 0; yy < bh; yy++) {
+      const docY = y0 + yy;
+      const dy = docY + 0.5 - y;
+      for (let xx = 0; xx < bw; xx++) {
+        const docX = x0 + xx;
+        const dx = docX + 0.5 - x;
+        let lx = dx;
+        let ly = dy;
+        if (flat) {
+          const rx = dx * ca + dy * sa;
+          const ry = -dx * sa + dy * ca;
+          lx = rx;
+          ly = ry / flatness;
+        }
+        const d = Math.sqrt(lx * lx + ly * ly) / radius;
+        if (d >= 1) continue;
+        let cov = hardness >= 0.985 || d <= solid ? 1 : Math.pow(1 - (d - solid) / Math.max(1e-6, 1 - solid), falloffPow);
+        if (cov <= 0.0005) continue;
+        const gr = mixerGrain(docX * 0.55, docY * 0.55, seed);
+        if (textured) cov *= clamp(1 - texAmt * (0.25 + 0.85 * gr), 0, 1);
+        const t = clamp(cov * flow * carriedA * master, 0, 1);
+        if (t <= 0.0005) continue;
+
+        const idx = (yy * bw + xx) * 4;
+        const pa = data[idx + 3] / 255;
+        if (g.alphaLock && pa <= 0.002) continue;
+        const pr = data[idx] / 255;
+        const pg = data[idx + 1] / 255;
+        const pb = data[idx + 2] / 255;
+
+        // Bristle diffusion: a little of the paint under the tip tints the
+        // deposited colour locally, producing streaks over mixed boundaries.
+        let lr = cr;
+        let lg = cg;
+        let lb = cb;
+        if (diffusion > 0.001 && pa > 0.004) {
+          const tint = diffusion * 0.3 * (0.35 + 0.65 * gr) * Math.min(1, pa * 1.2);
+          lr = cr + (pr - cr) * tint;
+          lg = cg + (pg - cg) * tint;
+          lb = cb + (pb - cb) * tint;
+        }
+
+        let straightR: number;
+        let straightG: number;
+        let straightB: number;
+        let outA: number;
+        if (wetMix) {
+          mixPremultipliedPixel(pr * pa, pg * pa, pb * pa, pa, lr, lg, lb, 1, t, settings.colorMixing, cfg, out);
+          const mixedA = out[3];
+          straightR = out[0] / Math.max(mixedA, 1e-5);
+          straightG = out[1] / Math.max(mixedA, 1e-5);
+          straightB = out[2] / Math.max(mixedA, 1e-5);
+          outA = g.alphaLock ? pa : mixedA;
+        } else {
+          const paintA = g.alphaLock ? t * pa : t;
+          outA = paintA + pa * (1 - paintA);
+          if (outA <= 1e-5) continue;
+          straightR = (lr * paintA + pr * pa * (1 - paintA)) / outA;
+          straightG = (lg * paintA + pg * pa * (1 - paintA)) / outA;
+          straightB = (lb * paintA + pb * pa * (1 - paintA)) / outA;
+          if (g.alphaLock) outA = pa;
+        }
+        data[idx] = Math.round(clamp(straightR, 0, 1) * 255);
+        data[idx + 1] = Math.round(clamp(straightG, 0, 1) * 255);
+        data[idx + 2] = Math.round(clamp(straightB, 0, 1) * 255);
+        data[idx + 3] = Math.round(clamp(outA, 0, 1) * 255);
+      }
+    }
+    wctx.putImageData(img, x0, y0);
+  }
+
+  /**
+   * One wet-mixing dab:
+   *  1. sample the paint under the tip (weighted by the dab's falloff),
+   *  2. let the reservoir pick colour up and mix it in the chosen colour model,
+   *  3. decay carried load with Paint carry,
+   *  4. deposit the carried mixture with wet-mix or plain over blending.
+   */
+  private mixerDab(g: StrokeGesture, x: number, y: number, pressure: number) {
+    const s = g.mixer;
+    if (!s) return;
+    const wctx = g.working.getContext('2d');
+    if (!wctx) return;
+    const settings = s.settings;
+    const W = this.width;
+    const H = this.height;
+    let radius = effectiveRadius(g.baseSize, pressure, g.pressureSize);
+    if (radius < 0.35) return;
+
+    // Deterministic jitter so tests and timelapse replays are reproducible.
+    g.stampIndex++;
+    const seed = g.stampIndex;
+    let sx = x;
+    let sy = y;
+    if (g.jitter > 0.001) {
+      const rnd = (k: number) => mixerGrain(seed * 17.13 + k * 3.71, k * 11.9, seed);
+      const amount = clamp(g.jitter, 0, 1) * radius * 1.05;
+      sx += (rnd(1) - 0.5) * 2 * amount;
+      sy += (rnd(2) - 0.5) * 2 * amount;
+      radius *= 1 + (rnd(3) - 0.5) * 0.28 * clamp(g.jitter, 0, 1);
+    }
+
+    /* -------- 1. weighted pick-up from the active layer -------- */
+    const flat = g.style.tip === 'flat';
+    const ang = flat ? (g.style.angle * Math.PI) / 180 : 0;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    const flatness = clamp(g.style.flatness, 0.08, 1);
+    const ex = flat ? Math.abs(ca) * radius + Math.abs(sa) * radius * flatness : radius;
+    const ey = flat ? Math.abs(sa) * radius + Math.abs(ca) * radius * flatness : radius;
+    let x0 = Math.max(0, Math.floor(sx - ex - 1));
+    let y0 = Math.max(0, Math.floor(sy - ey - 1));
+    let x1 = Math.min(W, Math.ceil(sx + ex + 1));
+    let y1 = Math.min(H, Math.ceil(sy + ey + 1));
+    const sel = this.selection;
+    if (sel) {
+      x0 = Math.max(x0, Math.floor(sel.x));
+      y0 = Math.max(y0, Math.floor(sel.y));
+      x1 = Math.min(x1, Math.ceil(sel.x + sel.w));
+      y1 = Math.min(y1, Math.ceil(sel.y + sel.h));
+    }
+
+    let pickedR = 0;
+    let pickedG = 0;
+    let pickedB = 0;
+    let pickedA = 0;
+    let pickedAlphaSum = 0;
+    let covSum = 0;
+    if (x1 > x0 && y1 > y0) {
+      const bw = x1 - x0;
+      const bh = y1 - y0;
+      const img = wctx.getImageData(x0, y0, bw, bh);
+      const data = img.data;
+      const hardness = clamp(g.style.hardness, 0, 1);
+      const solid = hardness >= 0.985 ? 1 : hardness * 0.72;
+      const falloffPow = g.style.tip === 'soft' ? 1.65 : 1.35;
+      const texAmt = clamp(g.style.texture, 0, 1);
+      const textured = texAmt > 0.001;
+      for (let yy = 0; yy < bh; yy++) {
+        const docY = y0 + yy;
+        const dy = docY + 0.5 - sy;
+        for (let xx = 0; xx < bw; xx++) {
+          const docX = x0 + xx;
+          const dx = docX + 0.5 - sx;
+          let lx = dx;
+          let ly = dy;
+          if (flat) {
+            const rx = dx * ca + dy * sa;
+            const ry = -dx * sa + dy * ca;
+            lx = rx;
+            ly = ry / flatness;
+          }
+          const d = Math.sqrt(lx * lx + ly * ly) / radius;
+          if (d >= 1) continue;
+          let cov = hardness >= 0.985 || d <= solid ? 1 : Math.pow(1 - (d - solid) / Math.max(1e-6, 1 - solid), falloffPow);
+          if (cov <= 0.0005) continue;
+          if (textured) cov *= clamp(1 - texAmt * (0.25 + 0.85 * mixerGrain(docX * 0.55, docY * 0.55, seed)), 0, 1);
+          covSum += cov;
+          const idx = (yy * bw + xx) * 4;
+          const pa = data[idx + 3] / 255;
+          pickedAlphaSum += pa * cov;
+          if (pa <= 0.004) continue;
+          const w = cov * pa;
+          pickedR += (data[idx] / 255) * w;
+          pickedG += (data[idx + 1] / 255) * w;
+          pickedB += (data[idx + 2] / 255) * w;
+          pickedA += w;
+        }
+      }
+    }
+    if (pickedA > 1e-5) {
+      pickedR /= pickedA;
+      pickedG /= pickedA;
+      pickedB /= pickedA;
+    }
+    pickedA = covSum > 1e-6 ? pickedAlphaSum / covSum : 0;
+
+    // Sample All Layers: the pick-up colour comes from the merged artwork.
+    if (settings.sampleAllLayers && !g.erase) {
+      const sample = this.sampleCompositePoint({ x: sx, y: sy });
+      if (sample.a > 0.004) {
+        pickedR = sample.r / 255;
+        pickedG = sample.g / 255;
+        pickedB = sample.b / 255;
+        pickedA = sample.a;
+      }
+    }
+
+    /* -------- 2. reservoir pick-up and colour blend -------- */
+    const diameter = Math.max(1, radius * 2);
+    const dist = s.hasLast ? Math.hypot(sx - s.lastX, sy - s.lastY) : 0;
+    const pickupRate = mixerPickupRate(dist, diameter, settings, !s.hasLast);
+    const retention = s.hasLast ? mixerLoadRetention(dist, diameter, settings) : 1;
+    const oldA = clamp(s.carriedA * retention, 0, 1);
+    let newR = s.carriedR;
+    let newG = s.carriedG;
+    let newB = s.carriedB;
+    let newA = oldA;
+    if (pickedA > 0.001 && pickupRate > 0.0005) {
+      const mixAmt = clamp(settings.mix / 100, 0, 1);
+      const tPick = clamp(pickupRate * mixAmt, 0, 1);
+      const cfg = { perceptualStrength: settings.perceptual / 100, hueBlend: settings.hueBlend / 100 };
+      const out = MIX_PIXEL_OUT;
+      mixPremultipliedPixel(
+        s.carriedR * oldA,
+        s.carriedG * oldA,
+        s.carriedB * oldA,
+        oldA,
+        pickedR,
+        pickedG,
+        pickedB,
+        1,
+        tPick,
+        settings.colorMixing,
+        cfg,
+        out,
+      );
+      const mixedA = out[3];
+      if (mixedA > 1e-5) {
+        newR = out[0] / mixedA;
+        newG = out[1] / mixedA;
+        newB = out[2] / mixedA;
+      }
+      const gain = pickupRate * pickedA * (1 - oldA);
+      newA = clamp(mixedA + gain, 0, 1);
+    }
+    s.carriedR = clamp(newR, 0, 1);
+    s.carriedG = clamp(newG, 0, 1);
+    s.carriedB = clamp(newB, 0, 1);
+    s.carriedA = clamp(newA, 0, 1);
+    s.lastX = sx;
+    s.lastY = sy;
+    s.hasLast = true;
+
+    /* -------- 3. deposit the carried paint -------- */
+    this.mixerDepositAt(g, s, sx, sy, radius, seed, pressure);
+    if (this.symmetry) this.mixerDepositAt(g, s, W - sx, sy, radius, seed, pressure);
+  }
+
+  /** Remember or discard the reservoir at the end of a mixing stroke. */
+  private settleMixerStroke(g: StrokeGesture, canceled = false) {
+    const s = g.mixer;
+    if (!s) return;
+    if (canceled) {
+      this.mixerReservoir = s.prevReservoir ? { ...s.prevReservoir } : null;
+      return;
+    }
+    if (s.settings.autoClean) {
+      this.mixerReservoir = null;
+    } else {
+      this.mixerReservoir = { r: s.carriedR, g: s.carriedG, b: s.carriedB, a: s.carriedA };
+    }
+  }
+
+  /** Clear any paint remembered between mixing strokes. */
+  cleanMixerReservoir() {
+    this.mixerReservoir = null;
   }
 
   private canvasesDiffer(a: HTMLCanvasElement, b: HTMLCanvasElement): boolean {

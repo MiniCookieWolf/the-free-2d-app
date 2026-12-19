@@ -1,0 +1,423 @@
+import {
+  ClipboardPaste,
+  Copy,
+  Eye,
+  ImagePlus,
+  LassoSelect,
+  Maximize2,
+  Minus,
+  Play,
+  Plus,
+  Redo2,
+  Ruler,
+  Save,
+  Scissors,
+  Shapes,
+  SlidersHorizontal,
+  SquareDashed,
+  Trash2,
+  Type,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { engine } from '../bridge';
+import { saveCurrentToGallery } from '../galleryService';
+import { usePopover } from '../hooks';
+import { useStudio } from '../store';
+import { ModeSwitch, RangeField, TitleField } from './PaintBits';
+
+/* ------------------------------------------------------------------ */
+/*  Anchored popover                                                   */
+/* ------------------------------------------------------------------ */
+
+function PaintPopover({
+  anchorRef,
+  children,
+  width = 310,
+  label,
+}: {
+  anchorRef: RefObject<HTMLElement | null>;
+  children: ReactNode;
+  width?: number;
+  label: string;
+}) {
+  const [style, setStyle] = useState<CSSProperties>({ visibility: 'hidden', top: 56, left: 8, width });
+  useLayoutEffect(() => {
+    const place = () => {
+      const rect = anchorRef.current?.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const w = Math.min(width, vw - 16);
+      let left = rect ? rect.left + rect.width / 2 - w / 2 : (vw - w) / 2;
+      left = Math.max(8, Math.min(vw - w - 8, left));
+      const top = rect ? Math.min(vh - 120, rect.bottom + 8) : 56;
+      setStyle({ top, left, width: w });
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [anchorRef, width]);
+  return (
+    <div className="pst-popover" role="dialog" aria-label={label} style={style}>
+      {children}
+    </div>
+  );
+}
+
+function TopMenu({
+  label,
+  icon,
+  width = 310,
+  children,
+}: {
+  label: string;
+  icon: ReactNode;
+  width?: number;
+  children: (close: () => void) => ReactNode;
+}) {
+  const pop = usePopover<HTMLDivElement>();
+  return (
+    <div className="pst-top-menu" ref={pop.ref}>
+      <button
+        type="button"
+        className={`pst-top-circle ${pop.open ? 'is-open' : ''}`}
+        onClick={pop.toggle}
+        title={label}
+        aria-label={label}
+        aria-haspopup="dialog"
+        aria-expanded={pop.open}
+      >
+        {icon}
+      </button>
+      {pop.open && (
+        <PaintPopover anchorRef={pop.ref} width={width} label={label}>
+          {children(pop.close)}
+        </PaintPopover>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Menu contents                                                      */
+/* ------------------------------------------------------------------ */
+
+function ViewMenuContent() {
+  const doc = useStudio((s) => s.doc);
+  const zoom = useStudio((s) => s.view.zoom);
+  const mode = useStudio((s) => s.mode);
+  const timelineCollapsed = useStudio((s) => s.timelineCollapsed);
+  const toggleTimelineCollapsed = useStudio((s) => s.toggleTimelineCollapsed);
+  return (
+    <div className="pst-pop-body">
+      <div className="pst-pop-heading">
+        <span>View</span>
+        <small>{doc ? `${doc.width} x ${doc.height}` : ''}</small>
+      </div>
+      <ModeSwitch />
+      <TitleField />
+      <div className="pst-pop-section">
+        <span className="pst-pop-label">Zoom</span>
+        <div className="pst-zoom-row">
+          <button type="button" className="pst-round-btn" onClick={() => engine.zoomBy(1 / 1.25)} aria-label="Zoom out" title="Zoom out">
+            <Minus size={15} />
+          </button>
+          <button type="button" className="pst-zoom-value" onClick={() => engine.resetZoom()} title="Reset to 100%">
+            {Math.round(zoom * 100)}%
+          </button>
+          <button type="button" className="pst-round-btn" onClick={() => engine.zoomBy(1.25)} aria-label="Zoom in" title="Zoom in">
+            <Plus size={15} />
+          </button>
+        </div>
+        <div className="pst-chip-row">
+          <button type="button" className="pst-soft-btn" onClick={() => engine.fitView()} title="Fit the artwork to the stage (0)">
+            <Maximize2 size={13} /> Fit
+          </button>
+          <button type="button" className="pst-soft-btn" onClick={() => engine.resetZoom()} title="Zoom to 100% (1)">
+            100%
+          </button>
+          <button type="button" className="pst-soft-btn" onClick={() => engine.resetView()} title="Reset pan and rotation">
+            Reset view
+          </button>
+        </div>
+      </div>
+      {mode === 'animate' && (
+        <button type="button" className="pst-soft-btn pst-wide-btn" onClick={toggleTimelineCollapsed}>
+          {timelineCollapsed ? 'Expand timeline' : 'Collapse timeline'}
+        </button>
+      )}
+      <p className="pst-pop-hint">Two fingers pan, pinch to zoom and drag in a circle to rotate. Hold Z and drag to zoom, R and drag to rotate.</p>
+    </div>
+  );
+}
+
+function SelectionMenuContent() {
+  const doc = useStudio((s) => s.doc);
+  const hasSel = !!doc?.selectionActive;
+  const actions: { label: string; icon: ReactNode; run: () => void; disabled?: boolean }[] = [
+    { label: 'Select all', icon: <SquareDashed size={15} />, run: () => engine.selectAll() },
+    { label: 'Deselect', icon: <X size={15} />, run: () => engine.deselect(), disabled: !hasSel },
+    { label: 'Copy', icon: <Copy size={15} />, run: () => engine.copySelection(), disabled: !hasSel },
+    { label: 'Cut', icon: <Scissors size={15} />, run: () => engine.cutSelection(), disabled: !hasSel },
+    { label: 'Paste', icon: <ClipboardPaste size={15} />, run: () => engine.pasteClipboard() },
+    { label: 'Clear pixels', icon: <Trash2 size={15} />, run: () => engine.clearSelectionPixels('Clear selection'), disabled: !hasSel },
+  ];
+  return (
+    <div className="pst-pop-body">
+      <div className="pst-pop-heading">
+        <span>Selection</span>
+        <small>{hasSel ? 'Selection active' : 'Nothing selected'}</small>
+      </div>
+      <div className="pst-menu-grid">
+        {actions.map((a) => (
+          <button key={a.label} type="button" className="pst-menu-tile" onClick={a.run} disabled={a.disabled}>
+            {a.icon}
+            <span>{a.label}</span>
+          </button>
+        ))}
+      </div>
+      <p className="pst-pop-hint">Use the Select tool to drag a rectangle, then drag inside it to move pixels. Painting stays inside the selection.</p>
+    </div>
+  );
+}
+
+function StabilizerMenuContent() {
+  const activeTool = useStudio((s) => s.activeTool);
+  const brush = useStudio((s) => s.brush);
+  const eraser = useStudio((s) => s.eraser);
+  const setBrush = useStudio((s) => s.setBrush);
+  const setEraser = useStudio((s) => s.setEraser);
+  const applicable = activeTool === 'brush' || activeTool === 'eraser';
+  const value = activeTool === 'eraser' ? eraser.stabilizer : brush.stabilizer;
+  return (
+    <div className="pst-pop-body">
+      <div className="pst-pop-heading">
+        <span>Stabilizer</span>
+        <small>{activeTool === 'eraser' ? 'Eraser' : 'Brush'}</small>
+      </div>
+      <div className="pst-switch-row">
+        <span>Stabilize {activeTool === 'eraser' ? 'eraser' : 'brush'} strokes</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={value > 0.01}
+          aria-label="Toggle stabilizer"
+          className={`pst-switch ${value > 0.01 ? 'is-on' : ''}`}
+          disabled={!applicable}
+          onClick={() => {
+            const next = value > 0.01 ? 0 : 0.35;
+            if (activeTool === 'eraser') setEraser({ stabilizer: next });
+            else setBrush({ stabilizer: next });
+          }}
+        >
+          <span />
+        </button>
+      </div>
+      <RangeField
+        label="Smoothing"
+        value={Math.round(value * 100)}
+        min={0}
+        max={95}
+        display={`${Math.round(value * 100)}%`}
+        disabled={!applicable}
+        onChange={(v) => {
+          if (activeTool === 'eraser') setEraser({ stabilizer: v / 100 });
+          else setBrush({ stabilizer: v / 100 });
+        }}
+      />
+      <div className="pst-switch-row is-readonly">
+        <span>Real time smoothing</span>
+        <span className="pst-pill">{applicable && value > 0.01 ? 'On' : 'Off'}</span>
+      </div>
+      <p className="pst-pop-hint">
+        {applicable
+          ? 'Higher smoothing gives steadier curves with a slight follow lag. It is saved with the current brush.'
+          : 'Stabilizer applies to the Brush and Eraser tools. Choose one of them to adjust its smoothing.'}
+      </p>
+    </div>
+  );
+}
+
+function ShapeMenuContent({ close }: { close: () => void }) {
+  const shape = useStudio((s) => s.shape);
+  const setShape = useStudio((s) => s.setShape);
+  const setActiveTool = useStudio((s) => s.setActiveTool);
+  return (
+    <div className="pst-pop-body">
+      <div className="pst-pop-heading">
+        <span>Shape tool</span>
+        <small>Hold Shift to constrain</small>
+      </div>
+      <div className="pst-seg pst-seg-3" role="group" aria-label="Shape kind">
+        {(['line', 'rect', 'ellipse'] as const).map((kind) => (
+          <button key={kind} type="button" className={shape.kind === kind ? 'is-active' : ''} onClick={() => setShape({ kind })}>
+            {kind === 'line' ? 'Line' : kind === 'rect' ? 'Rectangle' : 'Ellipse'}
+          </button>
+        ))}
+      </div>
+      <div className="pst-seg pst-seg-3" role="group" aria-label="Shape paint mode">
+        {(['stroke', 'fill', 'both'] as const).map((mode) => (
+          <button key={mode} type="button" className={shape.mode === mode ? 'is-active' : ''} onClick={() => setShape({ mode })}>
+            {mode === 'stroke' ? 'Stroke' : mode === 'fill' ? 'Fill' : 'Both'}
+          </button>
+        ))}
+      </div>
+      <RangeField label="Stroke width" value={shape.strokeWidth} min={1} max={80} display={`${shape.strokeWidth} px`} onChange={(v) => setShape({ strokeWidth: v })} />
+      <RangeField label="Opacity" value={Math.round(shape.opacity * 100)} min={1} max={100} display={`${Math.round(shape.opacity * 100)}%`} onChange={(v) => setShape({ opacity: v / 100 })} />
+      <button
+        type="button"
+        className="pst-primary-btn pst-wide-btn"
+        onClick={() => {
+          setActiveTool('shape');
+          close();
+        }}
+      >
+        <Shapes size={15} /> Use Shape tool
+      </button>
+      <p className="pst-pop-hint">Filled and outlined shapes use the primary and secondary colors. The bottom sliders adjust width and opacity while the Shape tool is active.</p>
+    </div>
+  );
+}
+
+function SymmetryMenuContent() {
+  const symmetry = useStudio((s) => s.symmetry);
+  const setSymmetry = useStudio((s) => s.setSymmetry);
+  return (
+    <div className="pst-pop-body">
+      <div className="pst-pop-heading">
+        <span>Ruler &amp; symmetry</span>
+        <small>{symmetry ? 'Mirror X on' : 'Mirror X off'}</small>
+      </div>
+      <div className="pst-symmetry-card">
+        <div className={`pst-symmetry-visual ${symmetry ? 'is-on' : ''}`} aria-hidden="true">
+          <span className="pst-symmetry-axis" />
+          <span className="pst-symmetry-mark left" />
+          <span className="pst-symmetry-mark right" />
+        </div>
+        <div className="pst-symmetry-copy">
+          <strong>Mirror X symmetry</strong>
+          <small>Mirror strokes across the vertical centre line of the artwork.</small>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={symmetry}
+          aria-label="Mirror X symmetry"
+          className={`pst-switch ${symmetry ? 'is-on' : ''}`}
+          onClick={() => setSymmetry(!symmetry)}
+        >
+          <span />
+        </button>
+      </div>
+      <p className="pst-pop-hint">Works with Brush, Eraser, Smudge, mixing brushes and Shape strokes. Toggle it at any time without leaving the canvas.</p>
+    </div>
+  );
+}
+
+function InsertMenuContent({
+  close,
+  onImportImage,
+  onOpenNew,
+}: {
+  close: () => void;
+  onImportImage: () => void;
+  onOpenNew?: () => void;
+}) {
+  const openModal = useStudio((s) => s.openModal);
+  const actions: { label: string; hint: string; icon: ReactNode; run: () => void }[] = [
+    { label: 'Import image as layer', hint: 'PNG, JPEG, WebP, GIF or BMP', icon: <ImagePlus size={17} />, run: onImportImage },
+    { label: 'Add text...', hint: 'Place typography on the canvas', icon: <Type size={17} />, run: () => openModal({ type: 'text', x: 0, y: 0 }) },
+    { label: 'Add empty layer', hint: 'Insert above the active layer', icon: <LassoSelect size={17} />, run: () => engine.addLayer() },
+    { label: 'Save to My Gallery', hint: 'Stored locally on this device', icon: <Save size={17} />, run: () => void saveCurrentToGallery() },
+    { label: 'Timelapse...', hint: 'Preview and export the speedpaint', icon: <Play size={17} />, run: () => openModal({ type: 'timelapse' }) },
+    ...(onOpenNew ? [{ label: 'New artwork...', hint: 'Start a fresh canvas', icon: <Plus size={17} />, run: onOpenNew }] : []),
+  ];
+  return (
+    <div className="pst-pop-body">
+      <div className="pst-pop-heading">
+        <span>Materials &amp; import</span>
+        <small>Add content to your artwork</small>
+      </div>
+      <div className="pst-menu-list">
+        {actions.map((a) => (
+          <button
+            key={a.label}
+            type="button"
+            className="pst-menu-item"
+            onClick={() => {
+              a.run();
+              close();
+            }}
+          >
+            <span className="pst-menu-item-icon">{a.icon}</span>
+            <span className="pst-menu-item-text">
+              <strong>{a.label}</strong>
+              <small>{a.hint}</small>
+            </span>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/*  Top bar                                                            */
+/* ------------------------------------------------------------------ */
+
+export function PaintTopBar({
+  onImportImage,
+  onOpenNew,
+}: {
+  onImportImage: () => void;
+  onOpenNew?: () => void;
+}) {
+  const doc = useStudio((s) => s.doc);
+  return (
+    <header className="pst-topbar" role="toolbar" aria-label="Studio controls">
+      <div className="pst-history">
+        <button
+          type="button"
+          className="pst-top-circle"
+          disabled={!doc?.canUndo}
+          onClick={() => engine.undo()}
+          title={doc?.canUndo ? `Undo ${doc.undoLabel} (Ctrl+Z)` : 'Nothing to undo'}
+          aria-label={doc?.canUndo ? `Undo ${doc.undoLabel}` : 'Undo'}
+        >
+          <Undo2 size={18} />
+        </button>
+        <button
+          type="button"
+          className="pst-top-circle"
+          disabled={!doc?.canRedo}
+          onClick={() => engine.redo()}
+          title={doc?.canRedo ? `Redo ${doc.redoLabel} (Ctrl+Shift+Z)` : 'Nothing to redo'}
+          aria-label={doc?.canRedo ? `Redo ${doc.redoLabel}` : 'Redo'}
+        >
+          <Redo2 size={18} />
+        </button>
+      </div>
+      <div className="pst-top-menus">
+        <TopMenu label="View" icon={<Eye size={18} />} width={300}>
+          {() => <ViewMenuContent />}
+        </TopMenu>
+        <TopMenu label="Selection" icon={<LassoSelect size={18} />} width={290}>
+          {() => <SelectionMenuContent />}
+        </TopMenu>
+        <TopMenu label="Stabilizer" icon={<SlidersHorizontal size={18} />} width={292}>
+          {() => <StabilizerMenuContent />}
+        </TopMenu>
+        <TopMenu label="Shape tool" icon={<Shapes size={18} />} width={300}>
+          {(close) => <ShapeMenuContent close={close} />}
+        </TopMenu>
+        <TopMenu label="Ruler and symmetry" icon={<Ruler size={18} />} width={300}>
+          {() => <SymmetryMenuContent />}
+        </TopMenu>
+        <TopMenu label="Materials and import" icon={<ImagePlus size={18} />} width={300}>
+          {(close) => <InsertMenuContent close={close} onImportImage={onImportImage} onOpenNew={onOpenNew} />}
+        </TopMenu>
+      </div>
+    </header>
+  );
+}

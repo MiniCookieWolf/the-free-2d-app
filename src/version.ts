@@ -19,6 +19,21 @@ export const APP_BUILD_DATE = __APP_BUILD_DATE__;
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.3.0',
+    date: '2026-12-19',
+    title: 'Canvas-first studio UI & wet paint-mixing brushes',
+    changes: [
+      'New canvas-first paint studio: a full-bleed stage between dark circular top controls (Undo, Redo plus View, Selection, Stabilizer, Shape, Ruler and symmetry, and Materials and import popovers), two contextual bottom sliders and a compact bottom tool bar (swap colours, active tool, size disc, colour square, tool picker, layers count and menu).',
+      'Floating dark sheets for Tools, Brush, Color, Layer, Export and the app menu replace fixed side panels on phones, tablets and desktop while keeping the canvas, sliders and top bar visible. Phone fit-view brings the artwork closer to the stage edges.',
+      'New Color sheet: an interactive hue ring with an inner saturation and brightness diamond, recent and palette swatches, RGB and HSB tabs, a hex field and an alpha slider.',
+      'New Brush sheet: 15 presets with group tabs, search, live stroke previews, paint-mixing controls and a collapsible Brush lab for flow, hardness, spacing, texture, jitter, stabilizer, pressure and blend mode.',
+      'Wet paint-mixing brush engine: a paint reservoir picks up canvas colour, blends it in Regular, Perceptual (OKLab) or Pigment (subtractive OKLCh) mode and deposits the mixture with wet or plain over blending. Controls include Wetness, Paint load, Mix strength, Paint carry, Bristle blend, Hue vividness, Auto load, Auto clean, Sample merged and Mix with canvas, plus a live blue-yellow pigment blend sample.',
+      'Five new paint-mixing presets: Pigment Mixer, Wet Oil Blend, Watercolor Blend, Clean Blender and Perceptual Glaze. Mixing strokes are undoable, redoable, timelapse-aware, respect symmetry and selections, and can be cancelled by a second finger or Quick Eyedropper just like ordinary strokes.',
+      'New Layer sheet with active-layer preview, light layer cards, blend mode and opacity footer, rename, reorder, duplicate, merge, delete, visibility, lock, alpha lock and clipping actions. View popover adds zoom controls, workspace switching and title rename; Menu and Export sheets keep gallery, timelapse, touch settings, shortcuts, updates, about and every export reachable.',
+      'Animate mode gets a dark timeline dock with wrapped phone controls and compact chrome for short landscape screens; automated coverage adds a dedicated paint-studio and colour-mixing suite (162 checks).',
+    ],
+  },
+  {
     version: '2.2.0',
     date: '2026-12-18',
     title: 'Mobile layout & touchscreen gestures',

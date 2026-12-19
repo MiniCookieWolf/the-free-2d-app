@@ -1,3 +1,4 @@
+import { mixStraightRgb, resolveMixer } from './colorMix';
 import {
   clamp,
   colorToCss,
@@ -5,13 +6,14 @@ import {
   type BrushSettings,
   type ColorValue,
   type EraserSettings,
+  type MixerSettings,
   type TipType,
 } from './types';
 
 export interface BrushPreset {
   id: string;
   name: string;
-  group: 'Inking' | 'Sketch' | 'Paint' | 'Effects';
+  group: 'Inking' | 'Sketch' | 'Paint' | 'Mix' | 'Effects';
   tagline: string;
   settings: BrushSettings;
 }
@@ -45,8 +47,13 @@ function preset(
       pressureOpacity: s.pressureOpacity ?? false,
       blend: s.blend ?? 'source-over',
       glow: s.glow ?? 0,
+      ...(s.mixer ? { mixer: resolveMixer(s.mixer) } : {}),
     },
   };
+}
+
+function mixer(overrides: Partial<MixerSettings>): MixerSettings {
+  return resolveMixer({ enabled: true, ...overrides });
 }
 
 export const BRUSH_PRESETS: BrushPreset[] = [
@@ -152,6 +159,107 @@ export const BRUSH_PRESETS: BrushPreset[] = [
     pressureSize: true,
     pressureOpacity: true,
   }),
+  preset('pigment', 'Pigment Mixer', 'Mix', 'Wet paint that blends with canvas colors', {
+    tip: 'round',
+    size: 44,
+    hardness: 0.72,
+    flow: 0.84,
+    spacing: 0.09,
+    stabilizer: 0.18,
+    pressureSize: true,
+    pressureOpacity: false,
+    mixer: mixer({
+      colorMixing: 'pigment',
+      wet: 58,
+      load: 78,
+      mix: 68,
+      paintLife: 68,
+      diffusion: 38,
+      hueBlend: 42,
+      perceptual: 70,
+    }),
+  }),
+  preset('wet-oil', 'Wet Oil Blend', 'Mix', 'Buttery paint with long color carry', {
+    tip: 'texture',
+    size: 52,
+    hardness: 0.62,
+    flow: 0.78,
+    spacing: 0.085,
+    texture: 0.22,
+    jitter: 0.08,
+    stabilizer: 0.2,
+    pressureSize: true,
+    pressureOpacity: false,
+    mixer: mixer({
+      colorMixing: 'pigment',
+      wet: 78,
+      load: 68,
+      mix: 82,
+      paintLife: 82,
+      diffusion: 56,
+      hueBlend: 55,
+    }),
+  }),
+  preset('water-blend', 'Watercolor Blend', 'Mix', 'Loose wet washes that melt together', {
+    tip: 'soft',
+    size: 64,
+    hardness: 0.18,
+    flow: 0.4,
+    spacing: 0.08,
+    texture: 0.32,
+    jitter: 0.12,
+    stabilizer: 0.15,
+    pressureSize: true,
+    pressureOpacity: true,
+    mixer: mixer({
+      colorMixing: 'pigment',
+      wet: 92,
+      load: 42,
+      mix: 92,
+      paintLife: 44,
+      diffusion: 72,
+      hueBlend: 32,
+    }),
+  }),
+  preset('clean-blender', 'Clean Blender', 'Mix', 'A paint-free brush that smears and blends', {
+    tip: 'round',
+    size: 48,
+    hardness: 0.42,
+    flow: 0.9,
+    spacing: 0.085,
+    stabilizer: 0.22,
+    pressureSize: true,
+    pressureOpacity: false,
+    mixer: mixer({
+      colorMixing: 'pigment',
+      wet: 95,
+      load: 0,
+      mix: 100,
+      paintLife: 48,
+      diffusion: 60,
+      hueBlend: 35,
+    }),
+  }),
+  preset('luminous-mix', 'Perceptual Glaze', 'Mix', 'Bright optical blends for glazing and light', {
+    tip: 'round',
+    size: 38,
+    hardness: 0.58,
+    flow: 0.7,
+    spacing: 0.09,
+    stabilizer: 0.2,
+    pressureSize: true,
+    pressureOpacity: true,
+    mixer: mixer({
+      colorMixing: 'perceptual',
+      wet: 64,
+      load: 62,
+      mix: 74,
+      paintLife: 62,
+      diffusion: 26,
+      perceptual: 85,
+      hueBlend: 20,
+    }),
+  }),
   preset('neon', 'Neon Glow', 'Effects', 'Luminous light trail', {
     tip: 'neon',
     size: 9,
@@ -171,7 +279,8 @@ export function getPreset(id: string): BrushPreset {
 }
 
 export function brushFromPreset(id: string): BrushSettings {
-  return { ...getPreset(id).settings };
+  const source = getPreset(id).settings;
+  return { ...source, ...(source.mixer ? { mixer: { ...source.mixer } } : {}) };
 }
 
 export const DEFAULT_ERASER: EraserSettings = {
@@ -412,6 +521,97 @@ export function effectiveFlow(flow: number, pressure: number, pressureOpacity: b
 /*  Brush previews for the preset library                              */
 /* ------------------------------------------------------------------ */
 
+function previewPaintColor(color: ColorValue): ColorValue {
+  const lum = (0.299 * color.r + 0.587 * color.g + 0.114 * color.b) / 255;
+  const darken = lum > 0.68 ? clamp((lum - 0.55) * 1.4, 0, 0.7) : 0;
+  return {
+    r: lerp(color.r, 31, darken),
+    g: lerp(color.g, 41, darken),
+    b: lerp(color.b, 55, darken),
+    a: 1,
+  };
+}
+
+const MIX_PREVIEW_PALETTE: ColorValue[] = [
+  { r: 244, g: 208, b: 86, a: 1 },
+  { r: 230, g: 104, b: 96, a: 1 },
+  { r: 78, g: 132, b: 224, a: 1 },
+  { r: 244, g: 208, b: 86, a: 1 },
+];
+
+function paletteAt(t: number): ColorValue {
+  const x = clamp(t, 0, 1) * (MIX_PREVIEW_PALETTE.length - 1);
+  const i = Math.min(MIX_PREVIEW_PALETTE.length - 2, Math.floor(x));
+  const f = x - i;
+  const a = MIX_PREVIEW_PALETTE[i];
+  const b = MIX_PREVIEW_PALETTE[i + 1];
+  return { r: lerp(a.r, b.r, f), g: lerp(a.g, b.g, f), b: lerp(a.b, b.b, f), a: 1 };
+}
+
+/**
+ * Preview for a mixing brush: a band of several paint colours is laid down
+ * first, then the brush travels across it carrying and blending its own load.
+ */
+function renderMixerPreview(ctx: CanvasRenderingContext2D, W: number, H: number, b: BrushSettings, color: ColorValue) {
+  const m = resolveMixer(b.mixer);
+  const col = previewPaintColor(color);
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(7, 13, W - 14, 26, 7);
+  const band = ctx.createLinearGradient(7, 0, W - 7, 0);
+  MIX_PREVIEW_PALETTE.forEach((c, i) => band.addColorStop(i / (MIX_PREVIEW_PALETTE.length - 1), `rgb(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)})`));
+  ctx.fillStyle = band;
+  ctx.fill();
+  ctx.restore();
+
+  const style: StampStyle = styleFromBrush(b);
+  const previewRadius = clamp(b.size * 0.14, 2.6, 10);
+  const p0 = { x: 12, y: 35 };
+  const p1 = { x: 46, y: -5 };
+  const p2 = { x: 74, y: 58 };
+  const p3 = { x: W - 12, y: 20 };
+  const bez = (t: number) => {
+    const u = 1 - t;
+    return {
+      x: u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
+      y: u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y,
+    };
+  };
+  const steps = 76;
+  const pickup = clamp((m.wet / 100) * (m.mix / 100) * 0.26, 0, 0.75);
+  let carried = { r: col.r, g: col.g, b: col.b };
+  const cfg = { perceptualStrength: m.perceptual / 100, hueBlend: m.hueBlend / 100 };
+  let first = true;
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const pt = bez(t);
+    const sample = paletteAt((pt.x - 8) / (W - 16));
+    if (first) {
+      first = false;
+      if (m.load <= 0.001) carried = { r: sample.r, g: sample.g, b: sample.b };
+    } else {
+      const [r, g, bl] = mixStraightRgb(
+        carried.r / 255,
+        carried.g / 255,
+        carried.b / 255,
+        sample.r / 255,
+        sample.g / 255,
+        sample.b / 255,
+        pickup,
+        m.colorMixing,
+        cfg,
+      );
+      carried = { r: r * 255, g: g * 255, b: bl * 255 };
+    }
+    if (i % 2 !== 0) continue;
+    const pressure = 0.3 + 0.7 * Math.pow(Math.sin(Math.PI * clamp(t * 1.03, 0, 1)), 0.75);
+    const r = previewRadius * (b.pressureSize ? 0.55 + 0.45 * pressure : 1);
+    ctx.globalAlpha = clamp(effectiveFlow(b.flow, pressure, b.pressureOpacity) * 0.5, 0.08, 1);
+    drawStamp(ctx, pt.x, pt.y, r, { ...carried, a: 1 }, style, i * 11);
+  }
+  ctx.globalAlpha = 1;
+}
+
 export function renderBrushPreview(
   canvas: HTMLCanvasElement,
   b: BrushSettings,
@@ -426,6 +626,11 @@ export function renderBrushPreview(
   const ctx = canvas.getContext('2d')!;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, W, H);
+
+  if (variant === 'brush' && b.mixer?.enabled) {
+    renderMixerPreview(ctx, W, H, b, color);
+    return;
+  }
 
   const style: StampStyle =
     variant === 'eraser'
