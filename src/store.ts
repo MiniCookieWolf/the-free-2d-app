@@ -15,7 +15,7 @@ import type {
   TouchGestureSettings,
   ViewInfo,
 } from './engine/types';
-import { DEFAULT_TOUCH_SETTINGS } from './engine/types';
+import { DEFAULT_SHAPE_SETTINGS, DEFAULT_TOUCH_SETTINGS } from './engine/types';
 import type { BusyState, StudioMode, ToastTone, ToolId } from './engine/StudioEngine';
 import { brushFromPreset } from './engine/brushes';
 import type { GalleryArtworkRecord } from './gallery';
@@ -61,6 +61,8 @@ export interface StudioState {
   secondary: ColorValue;
   recentColors: ColorValue[];
   symmetry: boolean;
+  /** Live colour carried by a wet mixing brush during a stroke (null otherwise). */
+  mixColor: ColorValue | null;
 
   doc: DocInfo | null;
   view: ViewInfo;
@@ -160,12 +162,13 @@ export const useStudio = create<StudioState>((set, get) => ({
   touchSettings: loadTouchSettings(),
   bucket: { tolerance: 18, contiguous: true },
   gradient: { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 },
-  shape: { kind: 'line', mode: 'stroke', strokeWidth: 6, opacity: 1 },
+  shape: { ...DEFAULT_SHAPE_SETTINGS },
   eyedropper: { composite: true },
   primary: { r: 20, g: 24, b: 38, a: 1 },
   secondary: { r: 255, g: 107, b: 74, a: 1 },
   recentColors: [],
   symmetry: false,
+  mixColor: null,
 
   doc: null,
   view: { zoom: 1, panX: 0, panY: 0, rotation: 0 },

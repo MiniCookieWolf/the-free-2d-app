@@ -19,6 +19,20 @@ export const APP_BUILD_DATE = __APP_BUILD_DATE__;
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.4.0',
+    date: '2026-12-19',
+    title: 'Tablet tool rail, true real-time blending, shape colors, canvas background & reference window',
+    changes: [
+      'Adaptive tablet layout: landscape tablets and desktop windows (width 960 px+, height 560 px+, aspect ratio 1.2+) now show a persistent labelled tool rail with a brush-settings button, active-tool highlight and live brush-color dot. The rail automatically shows as many tools as the available height allows and moves extra tools behind a More button that opens the full Tools sheet.',
+      'Tablet optimisations: larger 42 px top controls, 40–46 px bottom-bar controls and a 58 px bottom bar; wider sheets; a three-column Tools sheet on tablets (including portrait) so more tools are visible without scrolling. Phones keep the compact sheet-based layout, and short landscape screens still use compressed chrome.',
+      'Real-time paint mixing: wet and blender brushes now blend a softly blurred local paint field across the brush footprint while dragging, so adjacent colors melt together in real time; the live carried color is streamed to the bottom color square (pulsing live ring) and the rail brush button while a mixing stroke is active.',
+      'Shape fill and outline colors: both can follow the current brush color, the secondary color, or a custom color picked in the Shape popover. Line shapes get their own Line color selector, Fill-only and Stroke-only modes show only the relevant color, and Brush-sourced colors update immediately when the brush color changes.',
+      'Canvas background is now a document setting behind every layer, not a filled Paper layer: choose White, Transparent, Warm paper or any custom color from New Artwork or the Layer sheet. Erasing, hiding or deleting layers never removes the background; background changes are undoable and timelapse-aware, exported correctly in PNG (transparent mode keeps alpha, opaque modes include the background), video and GIF, saved in .f2d projects, and legacy projects open unchanged with a transparent background behind their existing Paper layers.',
+      'New floating reference window: import any image from Materials & import or Menu, drag it by its header, resize it from the corner handle, replace or close it, and pick colors from its pixels with the reference eyedropper or Alt+click. It stays above the canvas, sits beneath sheets, is clamped inside the stage, and is never embedded in exported artwork or project files.',
+      'QA coverage extends to adaptive tablet/portrait/compact layouts, shape color sources, separated backgrounds with undo/redo, project round-trips and real PNG alpha/color checks, real-time mixing feedback, and reference window import/drag/resize/color-pick flows.',
+    ],
+  },
+  {
     version: '2.3.0',
     date: '2026-12-19',
     title: 'Canvas-first studio UI & wet paint-mixing brushes',

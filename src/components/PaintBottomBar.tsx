@@ -19,7 +19,8 @@ export function PaintBottomBar({
   onOpenSheet: (id: Exclude<SheetId, null>) => void;
 }) {
   const state = useStudio();
-  const { activeTool, primary, secondary, swapColors, doc } = state;
+  const { activeTool, primary, secondary, swapColors, doc, mixColor, brush } = state;
+  const liveMix = activeTool === 'brush' && brush.mixer?.enabled ? mixColor : null;
   const def = TOOLS.find((t) => t.id === activeTool) ?? TOOLS[0];
   const Icon = def.icon;
   const size = activeSize(state);
@@ -39,8 +40,14 @@ export function PaintBottomBar({
         <button type="button" className="pst-size-disc" onClick={openTool} title={`${toolTitle}: ${size} px`} aria-label={`${def.label} size ${size} pixels - open settings`}>
           <span>{size > 0 ? size : '--'}</span>
         </button>
-        <button type="button" className="pst-color-square" onClick={() => onOpenSheet('color')} title="Color wheel" aria-label="Open color wheel">
-          <span className="pst-color-square-inner" style={{ background: colorToCss(primary, primary.a) }} />
+        <button
+          type="button"
+          className={`pst-color-square ${liveMix ? 'is-live' : ''}`}
+          onClick={() => onOpenSheet('color')}
+          title={liveMix ? 'Live mixed brush colour - open color wheel' : 'Color wheel'}
+          aria-label={liveMix ? 'Open color wheel (live mixed brush colour)' : 'Open color wheel'}
+        >
+          <span className="pst-color-square-inner" style={{ background: colorToCss(liveMix ?? primary, liveMix ? 1 : primary.a) }} />
           <i style={{ background: colorToCss(secondary, 1) }} />
         </button>
         <button type="button" className="pst-bottom-btn pst-tools-chevron" onClick={() => onOpenSheet('tools')} title="Choose a tool" aria-label="Choose a tool">

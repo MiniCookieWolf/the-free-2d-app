@@ -16,6 +16,7 @@ engine.callbacks = {
   },
   onPlayback: (playback) => useStudio.setState({ playback }),
   onPickedColor: (color) => useStudio.getState().setPrimary(color, true),
+  onMixColor: (color) => useStudio.setState({ mixColor: color }),
   onRequestText: (pos) => useStudio.setState({ modal: { type: 'text', x: pos.x, y: pos.y } }),
   onToast: (message, tone) => useStudio.getState().pushToast(message, tone),
   onBusy: (busy) => useStudio.setState({ busy }),

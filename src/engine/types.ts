@@ -160,12 +160,33 @@ export interface GradientSettings {
 export type ShapeKind = 'line' | 'rect' | 'ellipse';
 export type ShapeMode = 'stroke' | 'fill' | 'both';
 
+export type ShapeColorSource = 'primary' | 'secondary' | 'custom';
+
 export interface ShapeSettings {
   kind: ShapeKind;
   mode: ShapeMode;
   strokeWidth: number;
   opacity: number;
+  /** Where the fill colour comes from. `primary` follows the current brush colour. */
+  fillSource: ShapeColorSource;
+  /** Hex colour used when `fillSource` is `custom`. */
+  fillColor: string;
+  /** Where the outline (or line) colour comes from. `primary` follows the brush colour. */
+  strokeSource: ShapeColorSource;
+  /** Hex colour used when `strokeSource` is `custom`. */
+  strokeColor: string;
 }
+
+export const DEFAULT_SHAPE_SETTINGS: ShapeSettings = {
+  kind: 'line',
+  mode: 'stroke',
+  strokeWidth: 6,
+  opacity: 1,
+  fillSource: 'primary',
+  fillColor: '#38bdf8',
+  strokeSource: 'primary',
+  strokeColor: '#0f172a',
+};
 
 export interface EyedropperSettings {
   composite: boolean;
@@ -263,11 +284,26 @@ export const DEFAULT_TOUCH_SETTINGS: TouchGestureSettings = {
   palmRejection: true,
 };
 
+export type BackgroundMode = 'white' | 'transparent' | 'color';
+
+/**
+ * Document canvas background. It is rendered behind every layer and is not a
+ * layer itself, so erasing, hiding or deleting layers never removes it.
+ */
+export interface BackgroundSettings {
+  mode: BackgroundMode;
+  /** Hex colour used when mode is `color`. */
+  color: string;
+}
+
+export const DEFAULT_BACKGROUND: BackgroundSettings = { mode: 'white', color: '#f7f3ea' };
+
 export interface DocInfo {
   id: string;
   name: string;
   width: number;
   height: number;
+  background: BackgroundSettings;
   frames: FrameInfo[];
   activeFrameIndex: number;
   /** Timeline presentation currently used by the Animation workspace. */
@@ -325,7 +361,9 @@ export interface NewProjectOptions {
   name: string;
   width: number;
   height: number;
-  background: 'white' | 'paper' | 'transparent';
+  background: 'white' | 'paper' | 'transparent' | 'color';
+  /** Hex colour used when `background` is `'color'`. */
+  backgroundColor?: string;
   /** Animation documents open with their own blank frame timeline. */
   mode?: 'illustrate' | 'animate';
   /** Timeline presentation for animation documents (defaults to the frame strip). */
@@ -395,6 +433,8 @@ export interface ProjectFileData {
   fps: number;
   playMode: PlayMode;
   onion: OnionSettings;
+  /** Document canvas background, independent of the layer stack (v2.4+). */
+  background?: BackgroundSettings;
   mode: WorkspaceMode;
   animationInitialized: boolean;
   activeFrameIndex: number;

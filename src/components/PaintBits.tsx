@@ -5,6 +5,21 @@ import { renderBrushPreview } from '../engine/brushes';
 import type { BrushSettings, ColorValue } from '../engine/types';
 import { useStudio } from '../store';
 
+/** Short labels used by the tool sheet and the wide-screen tool rail. */
+export const TOOL_SHORT_LABELS: Record<string, string> = {
+  brush: 'Brush',
+  eraser: 'Eraser',
+  smudge: 'Smudge',
+  bucket: 'Fill',
+  gradient: 'Gradient',
+  shape: 'Shape',
+  text: 'Text',
+  eyedropper: 'Eyedropper',
+  select: 'Select',
+  hand: 'Pan',
+  zoom: 'Zoom',
+};
+
 /** Small control primitives shared by the compact paint studio chrome. */
 
 export function ModeSwitch({ className = '' }: { className?: string }) {

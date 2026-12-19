@@ -1,5 +1,6 @@
-import { BLEND_MODES, DEFAULT_TOUCH_SETTINGS, clamp, cloneCanvas, colorToCss, rgbToHex } from './types';
+import { BLEND_MODES, DEFAULT_BACKGROUND, DEFAULT_SHAPE_SETTINGS, DEFAULT_TOUCH_SETTINGS, clamp, cloneCanvas, colorToCss, hexToRgb, rgbToHex } from './types';
 import type {
+  BackgroundSettings,
   BlendMode,
   BrushSettings,
   BucketSettings,
@@ -106,6 +107,8 @@ export interface EngineCallbacks {
   onTimelapse?: (stats: TimelapseStats) => void;
   onPlayback?: (state: PlaybackState) => void;
   onPickedColor?: (color: ColorValue) => void;
+  /** Live colour currently carried by a wet mixing brush (null when the stroke ends). */
+  onMixColor?: (color: ColorValue | null) => void;
   onRequestText?: (pos: Point) => void;
   onToast?: (message: string, tone?: ToastTone) => void;
   onBusy?: (busy: BusyState | null) => void;
@@ -136,6 +139,7 @@ interface InternalFrame {
 interface IllustrateSnapshot {
   kind: 'illustrate';
   frame: InternalFrame;
+  background?: BackgroundSettings;
 }
 
 interface AnimateSnapshot {
@@ -143,6 +147,7 @@ interface AnimateSnapshot {
   timelineStyle: TimelineStyle;
   frames: InternalFrame[];
   activeFrameId: string;
+  background?: BackgroundSettings;
   /** Layer-keyframe timeline state (present when timelineStyle === 'layers'). */
   layerTracks?: InternalLayerTrack[];
   layerFrameCount?: number;
@@ -259,6 +264,8 @@ interface MixerStrokeState {
   lastY: number;
   hasLast: boolean;
   prevReservoir: ReservoirPaint | null;
+  emittedMix: boolean;
+  lastMixEmit: number;
 }
 
 interface SmudgeGesture extends GestureBase {
@@ -493,8 +500,10 @@ export class StudioEngine {
   smudge: SmudgeSettings = { size: 42, strength: 0.65 };
   bucket: BucketSettings = { tolerance: 18, contiguous: true };
   gradient: GradientSettings = { type: 'linear', mode: 'primary-secondary', reverse: false, opacity: 1 };
-  shape: ShapeSettings = { kind: 'line', mode: 'stroke', strokeWidth: 6, opacity: 1 };
+  shape: ShapeSettings = { ...DEFAULT_SHAPE_SETTINGS };
   eyedropper: EyedropperSettings = { composite: true };
+  /** Document canvas background (separate from the layer stack). */
+  background: BackgroundSettings = { ...DEFAULT_BACKGROUND };
   primary: ColorValue = { r: 20, g: 24, b: 38, a: 1 };
   secondary: ColorValue = { r: 255, g: 107, b: 74, a: 1 };
   /** Touchscreen navigation & shortcut preferences. */
@@ -658,13 +667,46 @@ export class StudioEngine {
   /*  Document basics                                                 */
   /* ================================================================ */
 
-  private initBlankDoc(title: string, w: number, h: number, background: NewProjectOptions['background'], emit = true) {
+  private normalizeBackground(input: Partial<BackgroundSettings> | null | undefined, fallback: BackgroundSettings = this.background): BackgroundSettings {
+    const mode = input?.mode === 'white' || input?.mode === 'transparent' || input?.mode === 'color' ? input.mode : fallback.mode;
+    const raw = typeof input?.color === 'string' ? input.color.trim() : '';
+    const color = /^#[0-9a-fA-F]{6}$/.test(raw) ? raw.toLowerCase() : fallback.color;
+    return { mode, color };
+  }
+
+  private backgroundFromNewProject(background: NewProjectOptions['background'], customColor?: string): BackgroundSettings {
+    if (background === 'transparent') return { mode: 'transparent', color: '#f7f3ea' };
+    if (background === 'paper') return { mode: 'color', color: '#f7f3ea' };
+    if (background === 'color') return this.normalizeBackground({ mode: 'color', color: customColor }, { mode: 'color', color: '#f7f3ea' });
+    return { mode: 'white', color: '#f7f3ea' };
+  }
+
+  /** CSS colour painted behind every layer, or null for a transparent canvas. */
+  private backgroundFillCss(): string | null {
+    if (this.background.mode === 'white') return '#ffffff';
+    if (this.background.mode === 'color') return this.background.color;
+    return null;
+  }
+
+  /** Change the document background without touching any layer pixels. */
+  setBackground(patch: Partial<BackgroundSettings>) {
+    this.closePendingBeforeAction();
+    const next = this.normalizeBackground({ ...this.background, ...patch }, this.background);
+    if (next.mode === this.background.mode && next.color === this.background.color) return;
+    const prev = this.snapshot();
+    this.background = next;
+    this.frameThumbCache.clear();
+    this.pushHistory('Change background', prev, 0);
+  }
+
+  private initBlankDoc(title: string, w: number, h: number, background: NewProjectOptions['background'], emit = true, customColor?: string) {
     this.width = Math.round(clamp(w, 16, 4096));
     this.height = Math.round(clamp(h, 16, 4096));
     this.title = title || 'Untitled';
     this.fps = 12;
     this.playMode = 'loop';
     this.onion = { ...DEFAULT_ONION };
+    this.background = this.backgroundFromNewProject(background, customColor);
     this.selection = null;
     this.clipboard = null;
     this.symmetry = false;
@@ -675,9 +717,8 @@ export class StudioEngine {
     this.captureSeq = 0;
     this.stopPlaybackInternal();
     this.layerCounter = 1;
-    const layer = this.createBlankLayer(background === 'transparent' ? 'Layer 1' : 'Paper');
-    if (background === 'white') this.fillLayer(layer, '#ffffff');
-    else if (background === 'paper') this.fillLayer(layer, '#f7f3ea');
+    // The background is now a document property, so the first real layer stays empty.
+    const layer = this.createBlankLayer('Layer 1');
     const frame: InternalFrame = { id: uid('fr'), layers: [layer], activeLayerId: layer.id };
     // The illustration starts as its own layer stack. The animation timeline is
     // created separately the first time Animate mode is entered.
@@ -727,10 +768,9 @@ export class StudioEngine {
     };
   }
 
-  private createBlankAnimationFrame(background?: NewProjectOptions['background']): InternalFrame {
+  private createBlankAnimationFrame(_background?: NewProjectOptions['background']): InternalFrame {
+    // Background is shared by the whole document, not baked into each frame.
     const layer = this.createBlankLayer(`Layer ${++this.layerCounter}`);
-    if (background === 'white') this.fillLayer(layer, '#ffffff');
-    else if (background === 'paper') this.fillLayer(layer, '#f7f3ea');
     return { id: uid('fr'), layers: [layer], activeLayerId: layer.id };
   }
 
@@ -849,12 +889,14 @@ export class StudioEngine {
   }
 
   private animateSnapshot(): AnimateSnapshot {
+    const background = { ...this.background };
     if (this.timelineStyle === 'layers') {
       return {
         kind: 'animate',
         timelineStyle: 'layers',
         frames: [],
         activeFrameId: this.activeFrameId,
+        background,
         layerTracks: this.layerTracks.map((t) => this.copyTrack(t)),
         layerFrameCount: this.layerFrameCount,
         activeTrackId: this.activeTrackId,
@@ -866,6 +908,7 @@ export class StudioEngine {
       timelineStyle: 'frames',
       frames: this.frames.map((f) => this.copyFrameMeta(f)),
       activeFrameId: this.activeFrameId,
+      background,
     };
   }
 
@@ -1111,12 +1154,14 @@ export class StudioEngine {
 
   private snapshot(): DocSnapshot {
     if (this.mode === 'illustrate') {
-      return { kind: 'illustrate', frame: this.copyFrameMeta(this.illustrationFrame!) };
+      return { kind: 'illustrate', frame: this.copyFrameMeta(this.illustrationFrame!), background: { ...this.background } };
     }
     return this.animateSnapshot();
   }
 
   private restore(snap: DocSnapshot) {
+    if (snap.background) this.background = { ...this.background, ...snap.background };
+    this.frameThumbCache.clear();
     if (snap.kind === 'illustrate') {
       this.illustrationFrame = this.copyFrameMeta(snap.frame);
       return;
@@ -1236,9 +1281,12 @@ export class StudioEngine {
   }
 
   private getFrameThumbSig(frame: InternalFrame): string {
-    return frame.layers
-      .map((l) => `${this.canvasId(l.canvas)}:${l.visible ? 1 : 0}:${l.opacity.toFixed(3)}:${l.blendMode}:${l.clipping ? 1 : 0}`)
-      .join('|');
+    return (
+      `bg:${this.background.mode}:${this.background.color}|` +
+      frame.layers
+        .map((l) => `${this.canvasId(l.canvas)}:${l.visible ? 1 : 0}:${l.opacity.toFixed(3)}:${l.blendMode}:${l.clipping ? 1 : 0}`)
+        .join('|')
+    );
   }
 
   private canvasId(c: HTMLCanvasElement): number {
@@ -1359,6 +1407,7 @@ export class StudioEngine {
       name: this.title,
       width: this.width,
       height: this.height,
+      background: { ...this.background },
       frames: framesInfo,
       activeFrameIndex: inAnimLayers ? playColumn : this.animationInitialized ? this.getActiveFrameIndex() : 0,
       timelineStyle: this.timelineStyle,
@@ -1524,7 +1573,7 @@ export class StudioEngine {
   private renderFrameTo(
     frame: InternalFrame,
     ctx: CanvasRenderingContext2D,
-    opts?: { background?: string; fit?: number; fitHeight?: number },
+    opts?: { background?: string | null; fit?: number; fitHeight?: number; noBackground?: boolean },
   ) {
     const fitW = opts?.fit ?? this.width;
     const fitH = opts?.fitHeight ?? this.height;
@@ -1537,9 +1586,14 @@ export class StudioEngine {
     ctx.shadowBlur = 0;
     ctx.shadowColor = 'transparent';
     ctx.clearRect(0, 0, fitW, fitH);
-    if (opts?.background) {
-      ctx.fillStyle = opts.background;
-      ctx.fillRect(0, 0, fitW, fitH);
+    if (!opts?.noBackground) {
+      // `background: undefined` paints the document background (white, custom
+      // colour or nothing for transparent); an explicit string/null overrides.
+      const bg = opts?.background === undefined ? this.backgroundFillCss() : opts.background;
+      if (bg) {
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, fitW, fitH);
+      }
     }
     ctx.scale(fitW / this.width, fitH / this.height);
 
@@ -1623,7 +1677,7 @@ export class StudioEngine {
       if (!f) return null;
       const c = makeCanvas(this.width, this.height);
       const ctx = c.getContext('2d')!;
-      this.renderFrameTo(f, ctx);
+      this.renderFrameTo(f, ctx, { noBackground: true });
       // tint the silhouette
       ctx.save();
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -1799,12 +1853,14 @@ export class StudioEngine {
     }
     if (this.gesture) this.finishGesture();
     this.activeTool = tool;
+    if (tool !== 'brush') this.callbacks.onMixColor?.(null);
     this.updateCursor();
     this.requestRender();
   }
 
   setBrush(b: BrushSettings) {
     this.brush = { ...b };
+    if (!b.mixer?.enabled) this.callbacks.onMixColor?.(null);
     this.requestRender();
   }
 
@@ -2154,7 +2210,7 @@ export class StudioEngine {
           ],
           activeLayerId: lower.id,
         };
-        this.renderFrameTo(fake, ctx);
+        this.renderFrameTo(fake, ctx, { noBackground: true });
         mergedTrack.keyframes.push(this.makeTrackKeyframe(mergedTrack, c, canvas));
       }
       this.layerTracks.splice(idx - 1, 2, mergedTrack);
@@ -2179,7 +2235,7 @@ export class StudioEngine {
     const prev = this.snapshot();
     const mergedCanvas = makeCanvas(this.width, this.height);
     const fakeFrame: InternalFrame = { id: 'merge', layers: [lower, upper], activeLayerId: lower.id };
-    this.renderFrameTo(fakeFrame, mergedCanvas.getContext('2d')!);
+    this.renderFrameTo(fakeFrame, mergedCanvas.getContext('2d')!, { noBackground: true });
     const merged: InternalLayer = {
       ...lower,
       canvas: mergedCanvas,
@@ -3510,6 +3566,8 @@ export class StudioEngine {
                 lastY: 0,
                 hasLast: false,
                 prevReservoir: this.mixerReservoir ? { ...this.mixerReservoir } : null,
+                emittedMix: false,
+                lastMixEmit: 0,
               },
             }
           : {}),
@@ -3654,6 +3712,62 @@ export class StudioEngine {
     const out = MIX_PIXEL_OUT;
     const wetMix = settings.mixWithCanvas;
 
+    // Real-time local paint field: a small, softly blurred colour grid sampled
+    // from the canvas under this dab. Feeding it into the carried paint per
+    // pixel lets adjacent colours melt together inside the brush footprint as
+    // the pointer moves, instead of only blending along the reservoir trail.
+    let blurW = 0;
+    let blurH = 0;
+    let blurCell = 1;
+    let blurGrid: Float64Array | null = null;
+    if (diffusion > 0.001) {
+      blurCell = Math.max(3, Math.min(14, Math.round(radius * 0.22)));
+      blurW = Math.max(1, Math.ceil(bw / blurCell));
+      blurH = Math.max(1, Math.ceil(bh / blurCell));
+      const sums = new Float64Array(blurW * blurH * 4);
+      for (let yy = 0; yy < bh; yy++) {
+        const gy = Math.min(blurH - 1, Math.floor(yy / blurCell));
+        for (let xx = 0; xx < bw; xx++) {
+          const idx = (yy * bw + xx) * 4;
+          const pa = data[idx + 3] / 255;
+          if (pa <= 0.004) continue;
+          const c = (gy * blurW + Math.min(blurW - 1, Math.floor(xx / blurCell))) * 4;
+          sums[c] += (data[idx] / 255) * pa;
+          sums[c + 1] += (data[idx + 1] / 255) * pa;
+          sums[c + 2] += (data[idx + 2] / 255) * pa;
+          sums[c + 3] += pa;
+        }
+      }
+      blurGrid = new Float64Array(blurW * blurH * 4);
+      for (let gy = 0; gy < blurH; gy++) {
+        for (let gx = 0; gx < blurW; gx++) {
+          let rr = 0;
+          let gg = 0;
+          let bb = 0;
+          let aa = 0;
+          for (let oy = -1; oy <= 1; oy++) {
+            const ny = clamp(gy + oy, 0, blurH - 1);
+            for (let ox = -1; ox <= 1; ox++) {
+              const nx = clamp(gx + ox, 0, blurW - 1);
+              const c = (ny * blurW + nx) * 4;
+              rr += sums[c];
+              gg += sums[c + 1];
+              bb += sums[c + 2];
+              aa += sums[c + 3];
+            }
+          }
+          const c = (gy * blurW + gx) * 4;
+          // Store blurred premultiplied sums and alpha sums. Sampling divides
+          // the blended colour sums by the blended alpha sum, which keeps the
+          // straight colour exact across cells of different pixel counts.
+          blurGrid[c] = rr;
+          blurGrid[c + 1] = gg;
+          blurGrid[c + 2] = bb;
+          blurGrid[c + 3] = aa;
+        }
+      }
+    }
+
     for (let yy = 0; yy < bh; yy++) {
       const docY = y0 + yy;
       const dy = docY + 0.5 - y;
@@ -3684,16 +3798,45 @@ export class StudioEngine {
         const pg = data[idx + 1] / 255;
         const pb = data[idx + 2] / 255;
 
-        // Bristle diffusion: a little of the paint under the tip tints the
-        // deposited colour locally, producing streaks over mixed boundaries.
+        // Bristle diffusion: mix the carried paint with a bilinear sample of
+        // the blurred local paint field. This is what melts wet edges together
+        // in real time while the brush is still moving.
         let lr = cr;
         let lg = cg;
         let lb = cb;
         if (diffusion > 0.001 && pa > 0.004) {
-          const tint = diffusion * 0.3 * (0.35 + 0.65 * gr) * Math.min(1, pa * 1.2);
-          lr = cr + (pr - cr) * tint;
-          lg = cg + (pg - cg) * tint;
-          lb = cb + (pb - cb) * tint;
+          let wetR = pr;
+          let wetG = pg;
+          let wetB = pb;
+          if (blurGrid) {
+            const fx = clamp((xx + 0.5) / blurCell - 0.5, 0, blurW - 1);
+            const fy = clamp((yy + 0.5) / blurCell - 0.5, 0, blurH - 1);
+            const ix0 = Math.floor(fx);
+            const iy0 = Math.floor(fy);
+            const ix1 = Math.min(blurW - 1, ix0 + 1);
+            const iy1 = Math.min(blurH - 1, iy0 + 1);
+            const tx = fx - ix0;
+            const ty = fy - iy0;
+            const i00 = (iy0 * blurW + ix0) * 4;
+            const i10 = (iy0 * blurW + ix1) * 4;
+            const i01 = (iy1 * blurW + ix0) * 4;
+            const i11 = (iy1 * blurW + ix1) * 4;
+            const w00 = (1 - tx) * (1 - ty);
+            const w10 = tx * (1 - ty);
+            const w01 = (1 - tx) * ty;
+            const w11 = tx * ty;
+            const avgA = blurGrid[i00 + 3] * w00 + blurGrid[i10 + 3] * w10 + blurGrid[i01 + 3] * w01 + blurGrid[i11 + 3] * w11;
+            if (avgA > 0.02) {
+              wetR = (blurGrid[i00] * w00 + blurGrid[i10] * w10 + blurGrid[i01] * w01 + blurGrid[i11] * w11) / avgA;
+              wetG = (blurGrid[i00 + 1] * w00 + blurGrid[i10 + 1] * w10 + blurGrid[i01 + 1] * w01 + blurGrid[i11 + 1] * w11) / avgA;
+              wetB = (blurGrid[i00 + 2] * w00 + blurGrid[i10 + 2] * w10 + blurGrid[i01 + 2] * w01 + blurGrid[i11 + 2] * w11) / avgA;
+            }
+          }
+          const wetAmt = clamp((settings.wet / 100) * 0.85 + 0.15, 0, 1);
+          const tint = diffusion * (0.16 + 0.42 * wetAmt) * (0.35 + 0.65 * gr) * (0.55 + 0.45 * Math.min(1, pa * 1.2));
+          lr = cr + (wetR - cr) * tint;
+          lg = cg + (wetG - cg) * tint;
+          lb = cb + (wetB - cb) * tint;
         }
 
         let straightR: number;
@@ -3888,6 +4031,20 @@ export class StudioEngine {
     s.lastY = sy;
     s.hasLast = true;
 
+    // Stream the live reservoir colour to the UI (throttled) so the brush
+    // indicator and colour square show what the brush is carrying right now.
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (!s.emittedMix || now - s.lastMixEmit >= 45) {
+      s.emittedMix = true;
+      s.lastMixEmit = now;
+      this.callbacks.onMixColor?.({
+        r: Math.round(clamp(s.carriedR, 0, 1) * 255),
+        g: Math.round(clamp(s.carriedG, 0, 1) * 255),
+        b: Math.round(clamp(s.carriedB, 0, 1) * 255),
+        a: clamp(0.35 + 0.65 * s.carriedA, 0.2, 1),
+      });
+    }
+
     /* -------- 3. deposit the carried paint -------- */
     this.mixerDepositAt(g, s, sx, sy, radius, seed, pressure);
     if (this.symmetry) this.mixerDepositAt(g, s, W - sx, sy, radius, seed, pressure);
@@ -3897,6 +4054,7 @@ export class StudioEngine {
   private settleMixerStroke(g: StrokeGesture, canceled = false) {
     const s = g.mixer;
     if (!s) return;
+    this.callbacks.onMixColor?.(null);
     if (canceled) {
       this.mixerReservoir = s.prevReservoir ? { ...s.prevReservoir } : null;
       return;
@@ -4098,8 +4256,18 @@ export class StudioEngine {
     this.gesture = g;
   }
 
+  /** Resolve a Shape fill/stroke colour source against the live brush colours. */
+  private resolveShapeColor(source: ShapeSettings['fillSource'], custom: string): ColorValue {
+    if (source === 'primary') return { ...this.primary, a: 1 };
+    if (source === 'secondary') return { ...this.secondary, a: 1 };
+    const rgb = hexToRgb(custom);
+    return { r: rgb.r, g: rgb.g, b: rgb.b, a: 1 };
+  }
+
   private drawOneShape(ctx: CanvasRenderingContext2D, a: Point, b: Point, shift: boolean, mirror = false) {
     const s = this.shape;
+    const fillColor = this.resolveShapeColor(s.fillSource, s.fillColor);
+    const strokeColor = this.resolveShapeColor(s.strokeSource, s.strokeColor);
     const x1 = a.x;
     const y1 = a.y;
     let x2 = b.x;
@@ -4124,7 +4292,7 @@ export class StudioEngine {
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
     if (s.kind === 'line') {
-      ctx.strokeStyle = colorToCss(this.primary, 1);
+      ctx.strokeStyle = colorToCss(strokeColor, 1);
       ctx.lineWidth = s.strokeWidth;
       ctx.beginPath();
       ctx.moveTo(x1, y1);
@@ -4138,7 +4306,7 @@ export class StudioEngine {
     const w = Math.abs(x2 - x1);
     const h = Math.abs(y2 - y1);
     if (s.mode === 'fill' || s.mode === 'both') {
-      ctx.fillStyle = colorToCss(this.primary, 1);
+      ctx.fillStyle = colorToCss(fillColor, 1);
       if (s.kind === 'rect') ctx.fillRect(x, y, w, h);
       else {
         ctx.beginPath();
@@ -4147,7 +4315,7 @@ export class StudioEngine {
       }
     }
     if (s.mode === 'stroke' || s.mode === 'both') {
-      ctx.strokeStyle = colorToCss(this.secondary, 1);
+      ctx.strokeStyle = colorToCss(strokeColor, 1);
       ctx.lineWidth = s.strokeWidth;
       if (s.kind === 'rect') ctx.strokeRect(x, y, w, h);
       else {
@@ -4712,7 +4880,7 @@ export class StudioEngine {
   newProject(opts: NewProjectOptions) {
     const startAnimate = opts.mode === 'animate';
     this.mode = startAnimate ? 'animate' : 'illustrate';
-    this.initBlankDoc(opts.name, opts.width, opts.height, opts.background, false);
+    this.initBlankDoc(opts.name, opts.width, opts.height, opts.background, false, opts.backgroundColor);
     if (startAnimate) {
       // Animation documents get their own blank timeline frame and layer stack.
       this.initializeAnimationWorkspace(true, opts.background);
@@ -4742,6 +4910,7 @@ export class StudioEngine {
       this.fps = demo.fps;
       this.playMode = demo.playMode;
       this.onion = { ...demo.onion };
+      this.background = { mode: 'white', color: '#f7f3ea' };
       this.selection = null;
       this.clipboard = null;
       this.symmetry = false;
@@ -4942,6 +5111,7 @@ export class StudioEngine {
       fps: this.fps,
       playMode: this.playMode,
       onion: { ...this.onion },
+      background: { ...this.background },
       mode: this.mode,
       animationInitialized: this.animationInitialized,
       activeFrameIndex: layerTimelineMode
@@ -5146,6 +5316,13 @@ export class StudioEngine {
       this.fps = clamp(Math.round(Number(anyData.fps) || 12), 1, 30);
       this.playMode = anyData.playMode === 'pingpong' || anyData.playMode === 'once' ? anyData.playMode : 'loop';
       this.onion = { ...DEFAULT_ONION, ...(anyData.onion || {}) };
+      // Projects from v2.4+ store the canvas background explicitly. Older files
+      // baked white/warm paper into a Paper layer, so falling back to a
+      // transparent background keeps their original appearance unchanged.
+      const rawBg = isV2 ? (v2 as unknown as { background?: Partial<BackgroundSettings> }).background : undefined;
+      this.background = rawBg && typeof rawBg === 'object'
+        ? this.normalizeBackground(rawBg, { mode: 'transparent', color: '#f7f3ea' })
+        : { mode: 'transparent', color: '#f7f3ea' };
       this.illustrationFrame = illustrationFrame;
       this.frames = animInit && !useLayerTL ? decodedFrames : [];
       this.animationInitialized = animInit;
@@ -5213,6 +5390,8 @@ export class StudioEngine {
   getGalleryThumbnail(): string {
     const c = makeCanvas(480, 300);
     const ctx = c.getContext('2d')!;
+    // Transparent canvases preview on white in the gallery; white/custom
+    // backgrounds keep their colour through the frame render.
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, 480, 300);
     const tmp = makeCanvas(this.width, this.height);
@@ -5261,11 +5440,19 @@ export class StudioEngine {
     const frame = this.getActiveFrame();
     const c = makeCanvas(this.width, this.height);
     const ctx = c.getContext('2d')!;
-    this.renderFrameTo(frame, ctx, { background: type === 'jpeg' ? '#ffffff' : undefined });
+    // JPEG has no alpha, so a transparent canvas falls back to white.
+    // PNG and JPEG otherwise follow the document background.
+    const background = type === 'jpeg' ? this.backgroundFillCss() ?? '#ffffff' : undefined;
+    this.renderFrameTo(frame, ctx, { background });
     const blob = await canvasToBlob(c, type === 'png' ? 'image/png' : 'image/jpeg', 0.93);
     downloadBlob(blob, `${safeFilename(this.title)}${type === 'png' ? '' : '-jpeg'}.${type === 'png' ? 'png' : 'jpg'}`);
+    const transparent = this.background.mode === 'transparent';
     this.callbacks.onToast?.(
-      type === 'png' ? 'Transparent PNG exported.' : 'JPEG exported (white background).',
+      type === 'png'
+        ? transparent
+          ? 'Transparent PNG exported.'
+          : 'PNG exported with the document background.'
+        : 'JPEG exported.',
       'success',
     );
   }
@@ -5291,7 +5478,7 @@ export class StudioEngine {
           const frame = this.getFrameForExport(seq[index]);
           ctx.save();
           ctx.scale(width / this.width, height / this.height);
-          this.renderFrameTo(frame, ctx, { background: '#ffffff' });
+          this.renderFrameTo(frame, ctx, { background: this.backgroundFillCss() ?? '#ffffff' });
           ctx.restore();
         },
       });
@@ -5332,7 +5519,7 @@ export class StudioEngine {
           const frame = this.getFrameForExport(seq[index]);
           ctx.save();
           ctx.scale(width / this.width, height / this.height);
-          this.renderFrameTo(frame, ctx, { background: '#ffffff' });
+          this.renderFrameTo(frame, ctx, { background: this.backgroundFillCss() ?? '#ffffff' });
           ctx.restore();
         },
       });

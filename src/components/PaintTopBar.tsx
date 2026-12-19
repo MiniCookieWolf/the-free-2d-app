@@ -6,6 +6,7 @@ import {
   LassoSelect,
   Maximize2,
   Minus,
+  Pipette,
   Play,
   Plus,
   Redo2,
@@ -22,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { engine } from '../bridge';
+import { colorToCss, type ShapeColorSource } from '../engine/types';
 import { saveCurrentToGallery } from '../galleryService';
 import { usePopover } from '../hooks';
 import { useStudio } from '../store';
@@ -239,10 +241,75 @@ function StabilizerMenuContent() {
   );
 }
 
+function ShapeColorRow({
+  label,
+  source,
+  custom,
+  primary,
+  secondary,
+  onChangeSource,
+  onChangeCustom,
+}: {
+  label: string;
+  source: ShapeColorSource;
+  custom: string;
+  primary: { r: number; g: number; b: number; a: number };
+  secondary: { r: number; g: number; b: number; a: number };
+  onChangeSource: (source: ShapeColorSource) => void;
+  onChangeCustom: (color: string) => void;
+}) {
+  const resolved = source === 'primary' ? colorToCss(primary, 1) : source === 'secondary' ? colorToCss(secondary, 1) : custom;
+  return (
+    <div className="pst-shape-color-row">
+      <div className="pst-shape-color-head">
+        <span className="pst-shape-color-label">{label}</span>
+        <span className="pst-shape-color-preview" style={{ background: resolved }} title={`Current ${label.toLowerCase()}`} aria-label={`Current ${label.toLowerCase()}`} />
+      </div>
+      <div className="pst-shape-color-choices" role="group" aria-label={`${label} source`}>
+        <button
+          type="button"
+          className={`pst-shape-color-btn ${source === 'primary' ? 'is-active' : ''}`}
+          aria-pressed={source === 'primary'}
+          onClick={() => onChangeSource('primary')}
+          title="Same as the currently selected brush color"
+        >
+          <i style={{ background: colorToCss(primary, 1) }} />
+          <span>Brush</span>
+        </button>
+        <button
+          type="button"
+          className={`pst-shape-color-btn ${source === 'secondary' ? 'is-active' : ''}`}
+          aria-pressed={source === 'secondary'}
+          onClick={() => onChangeSource('secondary')}
+          title="Use the secondary color"
+        >
+          <i style={{ background: colorToCss(secondary, 1) }} />
+          <span>Second</span>
+        </button>
+        <label className={`pst-shape-color-btn pst-shape-color-custom ${source === 'custom' ? 'is-active' : ''}`} title="Pick a custom color for this shape part">
+          <input
+            type="color"
+            aria-label={`Custom ${label.toLowerCase()}`}
+            value={custom}
+            onChange={(e) => {
+              onChangeSource('custom');
+              onChangeCustom(e.target.value);
+            }}
+          />
+          <i style={{ background: custom }} />
+          <span>Custom</span>
+        </label>
+      </div>
+    </div>
+  );
+}
+
 function ShapeMenuContent({ close }: { close: () => void }) {
   const shape = useStudio((s) => s.shape);
   const setShape = useStudio((s) => s.setShape);
   const setActiveTool = useStudio((s) => s.setActiveTool);
+  const primary = useStudio((s) => s.primary);
+  const secondary = useStudio((s) => s.secondary);
   return (
     <div className="pst-pop-body">
       <div className="pst-pop-heading">
@@ -263,6 +330,42 @@ function ShapeMenuContent({ close }: { close: () => void }) {
           </button>
         ))}
       </div>
+      {shape.kind === 'line' ? (
+        <ShapeColorRow
+          label="Line color"
+          source={shape.strokeSource}
+          custom={shape.strokeColor}
+          primary={primary}
+          secondary={secondary}
+          onChangeSource={(strokeSource) => setShape({ strokeSource })}
+          onChangeCustom={(strokeColor) => setShape({ strokeColor })}
+        />
+      ) : (
+        <>
+          {shape.mode !== 'stroke' && (
+            <ShapeColorRow
+              label="Fill color"
+              source={shape.fillSource}
+              custom={shape.fillColor}
+              primary={primary}
+              secondary={secondary}
+              onChangeSource={(fillSource) => setShape({ fillSource })}
+              onChangeCustom={(fillColor) => setShape({ fillColor })}
+            />
+          )}
+          {shape.mode !== 'fill' && (
+            <ShapeColorRow
+              label="Outline color"
+              source={shape.strokeSource}
+              custom={shape.strokeColor}
+              primary={primary}
+              secondary={secondary}
+              onChangeSource={(strokeSource) => setShape({ strokeSource })}
+              onChangeCustom={(strokeColor) => setShape({ strokeColor })}
+            />
+          )}
+        </>
+      )}
       <RangeField label="Stroke width" value={shape.strokeWidth} min={1} max={80} display={`${shape.strokeWidth} px`} onChange={(v) => setShape({ strokeWidth: v })} />
       <RangeField label="Opacity" value={Math.round(shape.opacity * 100)} min={1} max={100} display={`${Math.round(shape.opacity * 100)}%`} onChange={(v) => setShape({ opacity: v / 100 })} />
       <button
@@ -275,7 +378,7 @@ function ShapeMenuContent({ close }: { close: () => void }) {
       >
         <Shapes size={15} /> Use Shape tool
       </button>
-      <p className="pst-pop-hint">Filled and outlined shapes use the primary and secondary colors. The bottom sliders adjust width and opacity while the Shape tool is active.</p>
+      <p className="pst-pop-hint">Fill and outline colors can follow the current brush color, the secondary color, or a custom color picked here. The bottom sliders adjust width and opacity while the Shape tool is active.</p>
     </div>
   );
 }
@@ -319,14 +422,17 @@ function InsertMenuContent({
   close,
   onImportImage,
   onOpenNew,
+  onOpenReference,
 }: {
   close: () => void;
   onImportImage: () => void;
   onOpenNew?: () => void;
+  onOpenReference: () => void;
 }) {
   const openModal = useStudio((s) => s.openModal);
   const actions: { label: string; hint: string; icon: ReactNode; run: () => void }[] = [
     { label: 'Import image as layer', hint: 'PNG, JPEG, WebP, GIF or BMP', icon: <ImagePlus size={17} />, run: onImportImage },
+    { label: 'Reference window...', hint: 'Import, drag, resize and color-pick from a reference', icon: <Pipette size={17} />, run: onOpenReference },
     { label: 'Add text...', hint: 'Place typography on the canvas', icon: <Type size={17} />, run: () => openModal({ type: 'text', x: 0, y: 0 }) },
     { label: 'Add empty layer', hint: 'Insert above the active layer', icon: <LassoSelect size={17} />, run: () => engine.addLayer() },
     { label: 'Save to My Gallery', hint: 'Stored locally on this device', icon: <Save size={17} />, run: () => void saveCurrentToGallery() },
@@ -369,9 +475,11 @@ function InsertMenuContent({
 export function PaintTopBar({
   onImportImage,
   onOpenNew,
+  onOpenReference,
 }: {
   onImportImage: () => void;
   onOpenNew?: () => void;
+  onOpenReference: () => void;
 }) {
   const doc = useStudio((s) => s.doc);
   return (
@@ -415,7 +523,7 @@ export function PaintTopBar({
           {() => <SymmetryMenuContent />}
         </TopMenu>
         <TopMenu label="Materials and import" icon={<ImagePlus size={18} />} width={300}>
-          {(close) => <InsertMenuContent close={close} onImportImage={onImportImage} onOpenNew={onOpenNew} />}
+          {(close) => <InsertMenuContent close={close} onImportImage={onImportImage} onOpenNew={onOpenNew} onOpenReference={onOpenReference} />}
         </TopMenu>
       </div>
     </header>

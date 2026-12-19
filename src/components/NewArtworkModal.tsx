@@ -37,7 +37,8 @@ export function NewArtworkModal() {
   const [presetId, setPresetId] = useState('wide');
   const [customW, setCustomW] = useState(1600);
   const [customH, setCustomH] = useState(900);
-  const [background, setBackground] = useState<'white' | 'paper' | 'transparent'>('white');
+  const [background, setBackground] = useState<'white' | 'paper' | 'transparent' | 'color'>('white');
+  const [customBackground, setCustomBackground] = useState('#d9ecff');
   const [timelineStyle, setTimelineStyle] = useState<TimelineStyle>('frames');
   const isOpen = useStudio((s) => s.modal?.type === 'new');
 
@@ -55,6 +56,7 @@ export function NewArtworkModal() {
       width,
       height,
       background,
+      backgroundColor: background === 'color' ? customBackground : undefined,
       mode: workMode,
       timelineStyle: workMode === 'animate' ? timelineStyle : undefined,
     });
@@ -302,7 +304,33 @@ export function NewArtworkModal() {
                 )}
               </button>
             ))}
+            <button
+              type="button"
+              className={`bg-card ${background === 'color' ? 'is-active' : ''}`}
+              onClick={() => setBackground('color')}
+              title="Pick any canvas background color"
+            >
+              <span className="bg-swatch checker-bg">
+                <span style={{ background: customBackground }} />
+              </span>
+              <span className="bg-meta">
+                <strong>Custom color</strong>
+                <small>Any backdrop color</small>
+              </span>
+              {background === 'color' && (
+                <span className="size-check">
+                  <Check size={12} strokeWidth={3} />
+                </span>
+              )}
+            </button>
           </div>
+          {background === 'color' && (
+            <label className="custom-bg-row">
+              <span>Canvas background color</span>
+              <input type="color" aria-label="Canvas background color" value={customBackground} onChange={(e) => setCustomBackground(e.target.value)} />
+            </label>
+          )}
+          <p className="bg-note">Background is a document setting behind every layer - not a paint layer. You can change it any time from the Layer sheet.</p>
           {megapixels > 6 && (
             <p className="warn-line">
               Large canvas: brushes, onion skins and history snapshots use much more memory. A canvas under 2000 px keeps everything buttery smooth.

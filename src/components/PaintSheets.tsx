@@ -16,6 +16,7 @@ import {
   Lock,
   LockOpen,
   Merge,
+  Pipette,
   Play,
   Plus,
   RefreshCw,
@@ -45,7 +46,7 @@ import { saveCurrentToGallery } from '../galleryService';
 import { usePwa } from '../pwa';
 import { useStudio } from '../store';
 import { APP_VERSION } from '../version';
-import { BrushPreview, ModeSwitch, RangeField, TitleField } from './PaintBits';
+import { BrushPreview, ModeSwitch, RangeField, TitleField, TOOL_SHORT_LABELS } from './PaintBits';
 import { TOOLS } from './ToolRail';
 
 export type SheetId = null | 'tools' | 'brush' | 'color' | 'layers' | 'menu' | 'export';
@@ -110,20 +111,6 @@ function SwitchRow({
 /* ------------------------------------------------------------------ */
 /*  Tools sheet                                                        */
 /* ------------------------------------------------------------------ */
-
-const TOOL_SHORT_LABELS: Record<string, string> = {
-  brush: 'Brush',
-  eraser: 'Eraser',
-  smudge: 'Smudge',
-  bucket: 'Fill',
-  gradient: 'Gradient',
-  shape: 'Shape',
-  text: 'Text',
-  eyedropper: 'Eyedropper',
-  select: 'Select',
-  hand: 'Pan',
-  zoom: 'Zoom',
-};
 
 function ToolSheet({ onClose }: { onClose: () => void }) {
   const activeTool = useStudio((s) => s.activeTool);
@@ -883,6 +870,7 @@ function LayerSheet({ onClose }: { onClose: () => void }) {
 
   if (!doc) return null;
   const layers = doc.layers;
+  const bg = doc.background ?? { mode: 'white' as const, color: '#f7f3ea' };
   const active = layers.find((l) => l.id === doc.activeLayerId) ?? layers[0];
   const activeIndexTop = layers.findIndex((l) => l.id === active?.id);
   const canMoveUp = activeIndexTop > 0;
@@ -1073,6 +1061,61 @@ function LayerSheet({ onClose }: { onClose: () => void }) {
           </label>
         </div>
       )}
+
+      <section className="pst-bg-panel" aria-label="Canvas background">
+        <div className="pst-bg-head">
+          <span className="pst-panel-label">Canvas background</span>
+          <small>
+            {bg.mode === 'white' ? 'White' : bg.mode === 'transparent' ? 'Transparent' : `Colour ${bg.color.toUpperCase()}`}
+          </small>
+        </div>
+        <div className="pst-bg-options" role="group" aria-label="Background type">
+          <button
+            type="button"
+            className={`pst-bg-choice ${bg.mode === 'white' ? 'is-active' : ''}`}
+            aria-pressed={bg.mode === 'white'}
+            onClick={() => engine.setBackground({ mode: 'white' })}
+            title="White canvas background (separate from layers)"
+          >
+            <i style={{ background: '#ffffff' }} />
+            White
+          </button>
+          <button
+            type="button"
+            className={`pst-bg-choice ${bg.mode === 'transparent' ? 'is-active' : ''}`}
+            aria-pressed={bg.mode === 'transparent'}
+            onClick={() => engine.setBackground({ mode: 'transparent' })}
+            title="Transparent canvas background (checkerboard)"
+          >
+            <i className="pst-bg-transparent" />
+            Transparent
+          </button>
+          <button
+            type="button"
+            className={`pst-bg-choice ${bg.mode === 'color' && bg.color.toLowerCase() === '#f7f3ea' ? 'is-active' : ''}`}
+            aria-pressed={bg.mode === 'color' && bg.color.toLowerCase() === '#f7f3ea'}
+            onClick={() => engine.setBackground({ mode: 'color', color: '#f7f3ea' })}
+            title="Warm paper canvas background"
+          >
+            <i style={{ background: '#f7f3ea' }} />
+            Paper
+          </button>
+          <label
+            className={`pst-bg-choice pst-bg-custom ${bg.mode === 'color' && bg.color.toLowerCase() !== '#f7f3ea' ? 'is-active' : ''}`}
+            title="Custom canvas background colour"
+          >
+            <input
+              type="color"
+              aria-label="Custom background color"
+              value={bg.mode === 'color' ? bg.color : '#d9ecff'}
+              onChange={(e) => engine.setBackground({ mode: 'color', color: e.target.value })}
+            />
+            <i style={{ background: bg.mode === 'color' ? bg.color : '#d9ecff' }} />
+            Custom
+          </label>
+        </div>
+        <p className="pst-bg-hint">The background sits behind every layer. It is not a layer, so erasing, hiding or deleting layers never removes it.</p>
+      </section>
     </>
   );
 }
@@ -1085,16 +1128,19 @@ function MenuSheet({
   onClose,
   onOpen,
   onBack,
+  onOpenReference,
 }: {
   onClose: () => void;
   onOpen: (id: Exclude<SheetId, null>) => void;
   onBack: () => void;
+  onOpenReference: () => void;
 }) {
   const openModal = useStudio((s) => s.openModal);
   const updateReady = usePwa((s) => s.updateReady);
   const items: { label: string; hint: string; icon: ReactNode; run: () => void; dot?: boolean }[] = [
     { label: 'Export artwork...', hint: 'PNG, JPEG, GIF, video or project file', icon: <Download size={17} />, run: () => onOpen('export') },
     { label: 'Save to My Gallery', hint: 'Stored locally on this device', icon: <Save size={17} />, run: () => void saveCurrentToGallery() },
+    { label: 'Reference window...', hint: 'Import, drag, resize and color-pick from a reference', icon: <Pipette size={17} />, run: onOpenReference },
     { label: 'Timelapse...', hint: 'Preview and export the speedpaint', icon: <Play size={17} />, run: () => openModal({ type: 'timelapse' }) },
     { label: 'Gestures & touch...', hint: 'Two-finger undo, Quick Eyedropper, palm rejection', icon: <Smartphone size={17} />, run: () => openModal({ type: 'touch' }) },
     { label: 'Gestures & shortcuts...', hint: 'Keyboard and canvas gestures', icon: <Keyboard size={17} />, run: () => openModal({ type: 'shortcuts' }) },
@@ -1215,11 +1261,13 @@ export function PaintSheetHost({
   onClose,
   onOpen,
   onBack,
+  onOpenReference,
 }: {
   sheet: SheetId;
   onClose: () => void;
   onOpen: (id: Exclude<SheetId, null>) => void;
   onBack: () => void;
+  onOpenReference: () => void;
 }) {
   if (!sheet) return null;
   return (
@@ -1230,7 +1278,7 @@ export function PaintSheetHost({
         {sheet === 'brush' && <BrushSheet onClose={onClose} />}
         {sheet === 'color' && <ColorWheelSheet onClose={onClose} />}
         {sheet === 'layers' && <LayerSheet onClose={onClose} />}
-        {sheet === 'menu' && <MenuSheet onClose={onClose} onOpen={onOpen} onBack={onBack} />}
+        {sheet === 'menu' && <MenuSheet onClose={onClose} onOpen={onOpen} onBack={onBack} onOpenReference={onOpenReference} />}
         {sheet === 'export' && <ExportSheet onClose={onClose} />}
       </section>
     </div>
