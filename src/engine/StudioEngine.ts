@@ -2208,20 +2208,35 @@ export class StudioEngine {
 
     const displayFrame = this.getDisplayFrame();
     const comp = this.ensureComp();
-    this.renderFrameTo(displayFrame, comp.getContext('2d')!);
-
+    const compCtx = comp.getContext('2d')!;
     const showOnion =
       this.mode === 'animate' && this.onion.enabled && !this.playback.playing && this.getAnimationFrameCount() > 1;
+
     if (showOnion) {
+      // Paint the document background, then the tinted ghosts, then the active
+      // frame's layers without a background. Previously the active frame was
+      // composited with its opaque background first and drawn over the ghosts,
+      // which hid onion skins completely on white/paper/custom backgrounds.
+      this.renderFrameTo(displayFrame, compCtx, { noBackground: true });
+      const bg = this.backgroundFillCss();
+      if (bg) {
+        ctx.save();
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, this.width, this.height);
+        ctx.restore();
+      }
       this.ensureGhostCache();
-      // Onion skins are drawn behind the active frame so transparent cels reveal
-      // tinted past/future ghosts like tracing paper, while opaque art stays clean.
+      // Ghosts sit above the document background and behind the active frame so
+      // transparent cels reveal tinted past/future frames like tracing paper,
+      // while opaque strokes on the current frame stay clean.
       for (const gh of [...this.ghostPast, ...this.ghostFuture]) {
         ctx.save();
         ctx.globalAlpha = gh.alpha;
         ctx.drawImage(gh.canvas, 0, 0);
         ctx.restore();
       }
+    } else {
+      this.renderFrameTo(displayFrame, compCtx);
     }
 
     ctx.save();

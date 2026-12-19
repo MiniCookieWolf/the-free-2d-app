@@ -19,6 +19,16 @@ export const APP_BUILD_DATE = __APP_BUILD_DATE__;
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '2.8.1',
+    date: '2026-12-19',
+    title: 'Onion skin rendering and settings popover fixes',
+    changes: [
+      'Onion skin ghosts now render correctly on every document background: the stage paints the document background first, then the tinted past/future ghost frames, then the active frame layers without a background on top. Previously the active frame was composited with its opaque background first and that opaque image was drawn over the ghosts, so onion skins were completely hidden on white, paper and custom backgrounds. Ghosts now show on white, custom dark and transparent/checkerboard backgrounds in both Frame strip and Layer tracks, while opaque strokes on the current frame stay clean and untinted and playback still hides onion skins.',
+      'The Onion settings popover is now portaled to the page body with fixed, viewport-clamped positioning above (or below when needed) the Onion button, dark styling and a high z-index. Previously the timeline dock and full-bleed canvas clipped or covered the popover, so its Show onion skins toggle, Past/Future chips, ghost count steppers, opacity slider and tint color pickers were invisible or unclickable. It now works on desktop and phone, closes on outside click or Escape, and updates the canvas live.',
+      'QA adds Suite L (34 checks) covering onion skin ghost pixels over white/custom/transparent backgrounds, past/current/future layering, count-2 falloff alphas, opacity and tint colors, enabled/showPast/showFuture toggles, O shortcut, playback suppression, Layer tracks blank-keyframe ghosts, project settings round-trip, portaled desktop popover controls/vertical placement/hit testing, outside/Escape close and phone popover fit and touch toggle.',
+    ],
+  },
+  {
     version: '2.8.0',
     date: '2026-12-19',
     title: 'Vector text engine, selection quick bar & transform sessions, gradient guide and cleaner Liquify/strokes',

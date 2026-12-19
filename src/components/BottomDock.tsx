@@ -21,10 +21,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { engine } from '../bridge';
 import type { DocInfo, FrameInfo, OnionSettings, PlayMode, PlaybackState, TrackKeyframeInfo } from '../engine/types';
-import { usePopover } from '../hooks';
 import { useStudio } from '../store';
 import { Chip, IconButton, Slider, Toggle } from './ui';
 
@@ -34,66 +34,157 @@ import { Chip, IconButton, Slider, Toggle } from './ui';
 
 function OnionPopover() {
   const onion = useStudio((s) => s.doc?.onion);
-  const pop = usePopover<HTMLDivElement>();
+  const [open, setOpen] = useState(false);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  const [style, setStyle] = useState<CSSProperties>({
+    position: 'fixed',
+    left: 8,
+    top: 8,
+    width: 288,
+    visibility: 'hidden',
+    zIndex: 700,
+  });
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const place = () => {
+      const rect = anchorRef.current?.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const width = Math.min(288, Math.max(200, vw - 16));
+      let left = rect ? rect.left + rect.width * 0.5 - width / 2 : (vw - width) / 2;
+      left = Math.max(8, Math.min(vw - width - 8, left));
+      const popH = popRef.current?.offsetHeight ?? 300;
+      if (rect && rect.top - popH - 12 >= 8) {
+        // Open above the timeline button (clamped inside the viewport).
+        setStyle({
+          position: 'fixed',
+          left,
+          right: 'auto',
+          top: 'auto',
+          bottom: vh - rect.top + 10,
+          width,
+          maxHeight: Math.max(120, rect.top - 18),
+          visibility: 'visible',
+          zIndex: 700,
+        });
+      } else {
+        // Not enough space above: open below the button instead of off-screen.
+        const top = rect ? Math.max(8, Math.min(vh - 140, rect.bottom + 10)) : 56;
+        setStyle({
+          position: 'fixed',
+          left,
+          right: 'auto',
+          top,
+          bottom: 'auto',
+          width,
+          maxHeight: Math.max(120, vh - top - 10),
+          visibility: 'visible',
+          zIndex: 700,
+        });
+      }
+    };
+    place();
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [open]);
+
+  // Close the portaled popover on outside pointer contact or Escape.
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (anchorRef.current?.contains(target) || popRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
   if (!onion) return null;
   const patch = (p: Partial<OnionSettings>) => engine.setOnion(p);
+
   return (
-    <div className="pop-wrap" ref={pop.ref}>
+    <div className="pop-wrap">
       <button
+        ref={anchorRef}
         type="button"
         className={`tl-control-btn ${onion.enabled ? 'is-active' : ''}`}
-        onClick={pop.toggle}
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
         title="Onion skin settings"
       >
         <Layers size={15} />
         Onion
         <Settings2 size={13} className="tl-control-gear" />
       </button>
-      {pop.open && (
-        <div className="popover popover-up onion-pop">
-          <div className="popover-title">Onion skin</div>
-          <Toggle checked={onion.enabled} onChange={(v) => patch({ enabled: v })} label="Show onion skins" hint="Ghost frames behind the current frame" />
-          <div className="chip-grid two">
-            <Chip active={onion.showPast} onClick={() => patch({ showPast: !onion.showPast })}>
-              <span className="onion-swatch" style={{ background: onion.pastColor }} />
-              Past frames
-            </Chip>
-            <Chip active={onion.showFuture} onClick={() => patch({ showFuture: !onion.showFuture })}>
-              <span className="onion-swatch" style={{ background: onion.futureColor }} />
-              Future frames
-            </Chip>
-          </div>
-          <div className="stepper-field">
-            <span>Ghost frames each side</span>
-            <div className="stepper">
-              <button type="button" onClick={() => patch({ count: Math.max(1, onion.count - 1) })} aria-label="Fewer ghost frames">
-                −
-              </button>
-              <strong>{onion.count}</strong>
-              <button type="button" onClick={() => patch({ count: Math.min(3, onion.count + 1) })} aria-label="More ghost frames">
-                +
-              </button>
+      {open &&
+        createPortal(
+          <div
+            ref={popRef}
+            className="popover popover-up onion-pop pst-onion-pop"
+            role="dialog"
+            aria-label="Onion skin settings"
+            style={style}
+          >
+            <div className="popover-title">Onion skin</div>
+            <Toggle checked={onion.enabled} onChange={(v) => patch({ enabled: v })} label="Show onion skins" hint="Ghost frames behind the current frame" />
+            <div className="chip-grid two">
+              <Chip active={onion.showPast} onClick={() => patch({ showPast: !onion.showPast })}>
+                <span className="onion-swatch" style={{ background: onion.pastColor }} />
+                Past frames
+              </Chip>
+              <Chip active={onion.showFuture} onClick={() => patch({ showFuture: !onion.showFuture })}>
+                <span className="onion-swatch" style={{ background: onion.futureColor }} />
+                Future frames
+              </Chip>
             </div>
-          </div>
-          <Slider label="Ghost opacity" value={Math.round(onion.opacity * 100)} min={5} max={90} onChange={(v) => patch({ opacity: v / 100 })} format={(v) => `${v}%`} />
-          <div className="onion-colors">
-            <label>
-              <span>
-                <i style={{ background: onion.pastColor }} />
-                Past tint
-              </span>
-              <input type="color" value={onion.pastColor} onChange={(e) => patch({ pastColor: e.target.value })} />
-            </label>
-            <label>
-              <span>
-                <i style={{ background: onion.futureColor }} />
-                Future tint
-              </span>
-              <input type="color" value={onion.futureColor} onChange={(e) => patch({ futureColor: e.target.value })} />
-            </label>
-          </div>
-        </div>
-      )}
+            <div className="stepper-field">
+              <span>Ghost frames each side</span>
+              <div className="stepper">
+                <button type="button" onClick={() => patch({ count: Math.max(1, onion.count - 1) })} aria-label="Fewer ghost frames">
+                  −
+                </button>
+                <strong>{onion.count}</strong>
+                <button type="button" onClick={() => patch({ count: Math.min(3, onion.count + 1) })} aria-label="More ghost frames">
+                  +
+                </button>
+              </div>
+            </div>
+            <Slider label="Ghost opacity" value={Math.round(onion.opacity * 100)} min={5} max={90} onChange={(v) => patch({ opacity: v / 100 })} format={(v) => `${v}%`} />
+            <div className="onion-colors">
+              <label>
+                <span>
+                  <i style={{ background: onion.pastColor }} />
+                  Past tint
+                </span>
+                <input type="color" value={onion.pastColor} onChange={(e) => patch({ pastColor: e.target.value })} />
+              </label>
+              <label>
+                <span>
+                  <i style={{ background: onion.futureColor }} />
+                  Future tint
+                </span>
+                <input type="color" value={onion.futureColor} onChange={(e) => patch({ futureColor: e.target.value })} />
+              </label>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

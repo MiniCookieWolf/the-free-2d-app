@@ -1,7 +1,7 @@
 {
   "name": "the-free-2d-app",
   "private": true,
-  "version": "2.8.0",
+  "version": "2.8.1",
   "type": "module",
   "description": "The Free 2D App — a local-first illustration, animation and timelapse studio for the web.",
   "scripts": {
